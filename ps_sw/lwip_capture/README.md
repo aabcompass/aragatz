@@ -16,10 +16,10 @@ app create -name aragatz_echo -hw /path/to/aragatz.xsa -proc ps7_cortexa9_0 -os 
 app build -name aragatz_echo
 ```
 
-Программируйте PL соответствующим bitstream, выполните инициализацию PS по XSA и запустите echo ELF на CPU0 (Vitis Run/Debug). Откройте UART0, 115200 8N1. Пример статической пары на изолированном кабеле — плата 192.168.1.10/24, ПК 192.168.1.20/24. Подставляйте адрес платы из UART. В `xilinx_v2023.1` штатный echo привязывает TCP/7, хотя приветствие упоминает 6001. Сверяйте переменную port в сгенерированном echo.c. [Исходник echo.c AMD/Xilinx](https://github.com/Xilinx/embeddedsw/blob/xilinx_v2023.1/lib/sw_apps/lwip_echo_server/src/echo.c)
+Программируйте PL соответствующим bitstream, выполните инициализацию PS по XSA и запустите echo ELF на CPU0 (Vitis Run/Debug). Откройте UART0, 115200 8N1. На стенде Aragatz DHCP выключен. По UART адрес платы 192.168.7.10/24, шлюз 192.168.7.1. Драйвер обнаружил KSZ9031 по MDIO-адресу 7, согласовал 1000 Мбит/с и запустил echo на TCP/7. С ПК получены ответы ping. Режим duplex и результат побайтовой проверки TCP в этом логе отсутствуют. В `xilinx_v2023.1` штатный echo привязывает TCP/7, хотя приветствие упоминает 6001. Сверяйте переменную port в сгенерированном echo.c. [Исходник echo.c AMD/Xilinx](https://github.com/Xilinx/embeddedsw/blob/xilinx_v2023.1/lib/sw_apps/lwip_echo_server/src/echo.c)
 
 ```sh
-python3 host/aragatz.py echo 192.168.1.10 --port 7
+python3 host/aragatz.py echo 192.168.7.10 --port 7
 ```
 
 Критерий перехода к захвату — плата возвращает неизменными все 256 байт, известны IP, фактический PHY/link и порт. Сохраните строку драйвера `link speed for phy address ...`, состояние линка и duplex порта, к которому подключена плата. При прямом кабеле в Linux посмотрите `ethtool <интерфейс>`; при подключении через коммутатор снимите данные именно с порта платы. Если драйвер не выводит PHY ID, через отладчик в PHY initialization посмотрите результат MDIO чтения регистров 2/3 по обнаруженному адресу. Для duplex используйте статус согласования этого PHY по его datasheet либо диагностические данные порта. При отсутствии link проверьте модель и адрес PHY, схему reset и задержки RGMII по схеме платы. Здесь нет подтверждённых значений для этих настроек.
@@ -41,8 +41,8 @@ python3 ps_sw/lwip_capture/prepare_app.py /path/to/workspace/aragatz_capture/src
 Из корня репозитория на ПК (Python 3.8+; внешних пакетов нет):
 
 ```sh
-python3 host/aragatz.py capture 192.168.1.10 --out captures
-python3 host/aragatz.py capture 192.168.1.10 --repeat 30 --out measurement
+python3 host/aragatz.py capture 192.168.7.10 --out captures
+python3 host/aragatz.py capture 192.168.7.10 --repeat 30 --out measurement
 ```
 
 Первый запуск — прогрев и проверка одного файла. В отдельном каталоге каждого запуска находятся `capture.bin` и `capture.json`. Клиент проверяет записанный файл, указывает первый ошибочный фрагмент/кадр/слово при несовпадении рисунка и завершает процесс с ошибкой при EOF, тайм-ауте или нарушении протокола. Заголовок с неизвестным профилем отклоняется до приёма большого payload. Имя каталога уникально даже после перезагрузки платы.
@@ -50,7 +50,7 @@ python3 host/aragatz.py capture 192.168.1.10 --repeat 30 --out measurement
 При обрыве повторите чтение с `--read ID` (ID из JSON или ответа occupied). Когда ID ещё неизвестен, `--read` выбирает текущий снимок. Новый захват разрешает только успешная проверка ПК.
 
 ```sh
-python3 host/aragatz.py capture 192.168.1.10 --read --out recovered
+python3 host/aragatz.py capture 192.168.7.10 --read --out recovered
 ```
 
 | Показатель | Как его читать |
@@ -70,4 +70,4 @@ python3 host/aragatz.py capture 192.168.1.10 --read --out recovered
 python3 -m unittest discover -s host -p 'test_*.py'
 ```
 
-При подготовке ветки код C прошёл сборку на хосте с GCC и проверку модели MMIO/cache/raw TCP. Проверены пауза очереди и ERR_MEM, обрыв, READ/FAIL, ошибочный ID, ожидание двух подтверждений и отказ при неверном LAST_BYTES. Клиент на loopback принял поток из этой модели, обнаружил изменения CRC/COUNTER и усечение. На стенде предстоит собрать оба ELF, выполнить echo, снять PHY/link, провести захват и замерить скорость. Доступный в main файл hardware_tests_v3_validation.txt описывает хостовые тесты V3; успешная аппаратная V2 зафиксирована отдельно в handoff. [Исходные условия и состав данных стенда](../../docs/lwip_handoff.md)
+При подготовке ветки код C прошёл сборку на хосте с GCC и проверку модели MMIO/cache/raw TCP. Проверены пауза очереди и ERR_MEM, обрыв, READ/FAIL, ошибочный ID, ожидание двух подтверждений и отказ при неверном LAST_BYTES. Клиент на loopback принял поток из этой модели, обнаружил изменения CRC/COUNTER и усечение. В предоставленном UART-логе аппаратная V3 завершилась сообщениями `V3 REGRESSION PASS (10 groups)` и `BOOT TESTS: PASS`. На стенде запущен штатный echo, подтверждены гигабитный линк и ping. Следующие проверки — возврат 256 байт по TCP/7, затем сборка и запуск capture ELF и измерение полезной скорости выгрузки. [Исходные условия и состав данных стенда](../../docs/lwip_handoff.md)
