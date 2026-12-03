@@ -1,0 +1,79 @@
+# Run from a terminal: xsdb scripts/load_capture.tcl ?--cold?
+# Default: replace the CPU0 application on an initialized Aragatz board.
+# --cold: reset the system and configure PL and PS from the exported platform.
+set usage "Usage: xsdb scripts/load_capture.tcl ?--cold?"
+if {$argv eq "--help" || $argv eq "-h"} {
+    puts $usage
+    exit 0
+}
+if {[llength $argv] && $argv ne "--cold"} {
+    puts stderr $usage
+    exit 2
+}
+set cold [expr {$argv eq "--cold"}]
+set root [file dirname [file dirname [file normalize [info script]]]]
+set elf [file join $root build lwip_capture aragatz_capture.elf]
+set url tcp:127.0.0.1:13121
+
+# Validate inputs before interrupting the running application.
+set files [list $elf]
+if {$cold} {
+    set hw [file join $root vitis_workspace design_1_wrapper_1 export design_1_wrapper_1 hw]
+    set bit [file join $hw design_1_wrapper.bit]
+    set xsa [file join $hw design_1_wrapper.xsa]
+    set init [file join $hw ps7_init.tcl]
+    lappend files $bit $xsa $init
+}
+foreach path $files {
+    if {![file isfile $path] || ![file readable $path] || [file size $path] == 0} {
+        puts stderr "Missing, empty or unreadable file: $path"
+        exit 1
+    }
+}
+
+# -set requires a unique match; target numbers change between JTAG sessions.
+proc select_cpu0 {} {
+    targets -set -nocase -timeout 8 -filter {name =~ "*Cortex-A9*#0"}
+}
+proc select_pl {} {
+    targets -set -nocase -timeout 8 -filter {name =~ "xc7z035*"}
+}
+
+set connected 0
+set failed [catch {
+    puts "Connecting to $url"
+    connect -url $url
+    set connected 1
+    if {$cold} {
+        select_pl
+        select_cpu0
+        puts "Cold start: resetting the system and programming $bit"
+        rst -system -stop
+        after 500
+        select_pl
+        fpga -file $bit
+        select_cpu0
+        loadhw $xsa
+        namespace eval ::xsdb [list source $init]
+        ::xsdb::ps7_init
+        ::xsdb::ps7_post_config
+    } else {
+        select_cpu0
+        puts "Warm start: resetting Cortex-A9 CPU0"
+        rst -processor -stop
+    }
+    puts "Downloading $elf"
+    dow $elf
+    con
+    puts "CPU0 resumed. Check UART0 (115200 8N1) for: Listening on TCP 5001"
+} message]
+if {$failed} {
+    puts stderr "JTAG load failed: $message"
+    if {$connected && ![catch {targets} listing]} {
+        puts stderr $listing
+    }
+}
+if {$connected} {
+    catch {disconnect}
+}
+exit $failed
