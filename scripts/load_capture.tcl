@@ -1,18 +1,25 @@
-# Run from a terminal: xsdb scripts/load_capture.tcl ?--cold?
+# Run from a terminal: xsdb scripts/load_capture.tcl ?--cold? ?--control?
 # Default: replace the CPU0 application on an initialized Aragatz board.
 # --cold: reset the system and configure PL and PS from the exported platform.
-set usage "Usage: xsdb scripts/load_capture.tcl ?--cold?"
+set usage "Usage: xsdb scripts/load_capture.tcl ?--cold? ?--control?"
 if {$argv eq "--help" || $argv eq "-h"} {
     puts $usage
     exit 0
 }
-if {[llength $argv] && $argv ne "--cold"} {
-    puts stderr $usage
-    exit 2
+foreach opt $argv {
+    if {$opt ni {--cold --control}} {
+        puts stderr $usage
+        exit 2
+    }
 }
-set cold [expr {$argv eq "--cold"}]
+set cold [expr {"--cold" in $argv}]
 set root [file dirname [file dirname [file normalize [info script]]]]
 set elf [file join $root build lwip_capture aragatz_capture.elf]
+set banner "Listening on TCP 5001"
+if {"--control" in $argv} {
+    set elf [file join $root build control aragatz_control.elf]
+    set banner "Control TCP 5002, data TCP 5003"
+}
 set url tcp:127.0.0.1:13121
 
 # Validate inputs before interrupting the running application.
@@ -65,7 +72,7 @@ set failed [catch {
     puts "Downloading $elf"
     dow $elf
     con
-    puts "CPU0 resumed. Check UART0 (115200 8N1) for: Listening on TCP 5001"
+    puts "CPU0 resumed. Check UART0 (115200 8N1) for: $banner"
 } message]
 if {$failed} {
     puts stderr "JTAG load failed: $message"

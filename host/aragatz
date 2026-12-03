@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""Control an Aragatz board and its devices."""
+import argparse
+import json
+import socket
+import sys
+import time
+import uuid
+from board_protocol import request
+
+
+def integer(s):
+    return int(s, 0)
+
+
+def triggers(s):
+    names = s.split(",")
+    if any(n not in ("alg", "ext", "int") for n in names):
+        raise argparse.ArgumentTypeError("use alg,ext,int")
+    return sum({"alg": 1, "ext": 2, "int": 4}[n] for n in set(names))
+
+
+def build_parser():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--board", default="192.168.7.10", help="board address")
+    p.add_argument("--port", type=int, default=5002, help="control TCP port")
+    p.add_argument("--timeout", type=float, default=15, help="socket and operation timeout in seconds")
+    p.add_argument("--json", action="store_true", help="emit JSON")
+    groups = p.add_subparsers(dest="group", required=True)
+    for name, help_text in (("info","Show firmware and protocol versions"),("devices","List device instances"),
+                            ("status","Show board-wide status")):
+        groups.add_parser(name, help=help_text)
+    groupspec = {
+        "capture": ("Operate one Capture", "config configure start stop status stats clear-stats clear-errors trigger"),
+        "gen": ("Operate the test generator", "config configure start stop status stats clear-stats pause resume"),
+        "reg": ("Inspect named registers", "list read write"),
+        "ddr": ("Inspect DDR windows and banks", "map banks"),
+        "time": ("Inspect the timestamp source", "status"),
+        "diag": ("Run the HP0 boundary and alias check", "hp0 status"),
+        "debug": ("Control the UDP copy of UART output", "udp"),
+    }
+    for group, (doc, names) in groupspec.items():
+        subs = groups.add_parser(group, help=doc).add_subparsers(dest="op", required=True)
+        for name in names.split():
+            cmd = subs.add_parser(name)
+            if group == "capture" or (group,name) == ("diag","hp0"):
+                cmd.add_argument("--channel", type=int, required=True, choices=(1,2,3))
+            if group == "ddr" and name == "banks":
+                cmd.add_argument("--channel", type=int, choices=(1,2,3))
+            if group == "gen":
+                cmd.add_argument("--device", default="gen0", choices=["gen0"])
+            if (group,name) == ("capture","configure"):
+                for opt in ("frames","prev","events-per-bank"):
+                    cmd.add_argument("--"+opt,type=integer)
+                cmd.add_argument("--trigger",type=triggers,help="comma-separated alg,ext,int")
+            if (group,name) == ("gen","configure"):
+                cmd.add_argument("--mode",choices=("counter","constant"))
+                cmd.add_argument("--trigger-mode",choices=("off","alg","ext","both"))
+                for opt in ("rate-num","rate-den","constant","trigger-first","trigger-period","trigger-word","ext-width"):
+                    cmd.add_argument("--"+opt,type=integer)
+            if group == "reg":
+                cmd.add_argument("device")
+                if name != "list": cmd.add_argument("register")
+                if name == "write": cmd.add_argument("value",type=integer)
+            if group == "debug":
+                actions=cmd.add_subparsers(dest="action",required=True)
+                for action in ("on","off","status","set"):
+                    sub=actions.add_parser(action)
+                    if action=="set":
+                        sub.add_argument("--host",required=True,help="IPv4 log receiver")
+                        sub.add_argument("--port",dest="udp_port",type=int,default=5004)
+    return p
+
+
+def execute(args):
+    def call(*tokens):
+        return request(args.board,args.port,args.timeout,tokens)
+    group, op = args.group,getattr(args,"op",None)
+    if op is None: return call(group)
+    if group == "reg":
+        tail = [getattr(args,k) for k in ("register","value") if hasattr(args,k)]
+        return call(group,op,args.device,*tail)
+    if group == "debug":
+        tail = [socket.gethostbyname(args.host),args.udp_port] if args.action=="set" else []
+        return call(group,op,args.action,*tail)
+    if group == "ddr": return call(group,op,*([args.channel] if getattr(args,"channel",None) else []))
+    if group in ("time","diag") and op=="status": return call(group,op)
+    base = [group,args.channel,op] if group=="capture" else [group,op]
+    if op == "configure":
+        names={"frames":"N_FRAMES","prev":"N_PREV","events_per_bank":"N_FRAGMENTS","trigger":"TRIGGER_ENABLE",
+               "rate_num":"RATE_NUM","rate_den":"RATE_DEN","trigger_first":"TRIG_FIRST",
+               "trigger_period":"TRIG_PERIOD","trigger_word":"TRIG_WORD","ext_width":"EXT_WIDTH"}
+        tail=[]
+        for key,reg in names.items():
+            value=getattr(args,key,None)
+            if value is not None: tail.extend([reg,value])
+        if getattr(args,"mode",None): tail.extend(["MODE",("counter","constant").index(args.mode)])
+        if getattr(args,"trigger_mode",None): tail.extend(["TRIG_MODE",("off","alg","ext","both").index(args.trigger_mode)])
+        value=getattr(args,"constant",None)
+        if value is not None:
+            if not 0<=value<1<<64: raise ValueError("constant must fit uint64")
+            tail.extend(["CONSTANT_LO",value&0xffffffff,"CONSTANT_HI",value>>32])
+        return call(*base,*tail)
+    until=time.monotonic()+args.timeout
+    if group=="capture" and op=="start":
+        token=uuid.uuid4().hex
+        call(*base,token)
+        while time.monotonic()<until:
+            s=call("capture",args.channel,"status")
+            if s["run"]!=token or int(s["fault"]) or not int(s["enabled"]): raise ValueError(str(s))
+            if int(s["accepted"]): return s
+            time.sleep(.025)
+        raise TimeoutError("START pending; inspect capture status before issuing another command")
+    if group=="diag" and op=="hp0":
+        call(*base,args.channel)
+        while time.monotonic()<until:
+            s=call("diag","status")
+            if s["state"]=="pass": return s
+            if s["state"]!="running": raise ValueError(str(s))
+            time.sleep(.1)
+        raise TimeoutError("test still pending; use diag status")
+    return call(*base)
+
+
+def main():
+    p=build_parser()
+    args=p.parse_args()
+    if not 0<args.port<65536 or not 0<args.timeout<float("inf"): p.error("invalid port or timeout")
+    result=execute(args)
+    print(json.dumps(result,sort_keys=True) if args.json else " ".join(f"{k}={v}" for k,v in result.items()) or "OK")
+
+
+if __name__=="__main__":
+    try: main()
+    except (ValueError,OSError,EOFError) as exc: sys.exit(f"aragatz: {exc}")

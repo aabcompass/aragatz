@@ -1,0 +1,53 @@
+#!/usr/bin/env python3
+"""Receive completed banks and append verified whole events to per-channel .dat files."""
+import argparse
+import contextlib
+import sqlite3
+import sys
+import time
+from science import Archive, NetworkError, receive
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--board",default="192.168.7.10")
+    p.add_argument("--port",default=5003,type=int)
+    p.add_argument("--out",required=True,help="dedicated acquisition directory; reuse it after restart")
+    p.add_argument("--max-file-bytes",type=int,required=True,help="maximum bytes in one .dat file")
+    p.add_argument("--channels",default="all",help="all installed captures or comma-separated numbers, e.g. 1,3")
+    p.add_argument("--banks",type=int,help="exit after this many acknowledged banks (default: keep reading)")
+    p.add_argument("--timeout",type=float,default=120,help="socket timeout in seconds")
+    p.add_argument("--verify-counter",action="store_true",help="check all COUNTER words for algorithmic generator events")
+    a=p.parse_args()
+    try: channels={1,2,3} if a.channels=="all" else {int(s) for s in a.channels.split(",")}
+    except ValueError: p.error("invalid channel number")
+    if not channels or not channels<={1,2,3} or a.max_file_bytes<=0 or (a.banks is not None and a.banks<=0):
+        p.error("invalid channel, bank count or file limit")
+    if not 0<a.timeout<float("inf") or not 0<a.port<65536: p.error("invalid port or timeout")
+    mask=0 if a.channels=="all" else sum(1<<(c-1) for c in channels)
+    count=total=0
+    rx_time=0.0
+    started=time.monotonic()
+    with contextlib.closing(Archive(a.out)) as archive:
+        while a.banks is None or count<a.banks:
+            try: result=receive(a.board,a.port,a.timeout,mask,archive,a.max_file_bytes,a.verify_counter)
+            except NetworkError as exc:
+                print(f"Connection interrupted ({exc}); retrying in one second",file=sys.stderr,flush=True)
+                time.sleep(1)
+                continue
+            if result is None:
+                time.sleep(.1)
+                continue
+            h,state,elapsed=result
+            count+=1
+            total+=h["bytes"]
+            rx_time+=elapsed
+            print(f"d{h['channel']} run={h['run']} seq={h['seq']} {state} events={h['events']} "
+                  f"bytes={h['bytes']} CRC32={h['crc']:08x} RX={h['bytes']/max(elapsed,1e-9)/1e6:.2f} MB/s",flush=True)
+
+    print(f"{count} acknowledged banks, {total} bytes, aggregate RX {total/rx_time/1e6:.2f} MB/s, "
+          f"through disk and ACK {total/(time.monotonic()-started)/1e6:.2f} MB/s")
+
+if __name__=="__main__":
+    try: main()
+    except KeyboardInterrupt: sys.exit(130)
+    except (ValueError,KeyError,OSError,EOFError,sqlite3.Error) as exc: sys.exit(f"aragatz-read: {exc}")

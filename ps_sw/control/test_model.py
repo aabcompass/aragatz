@@ -1,0 +1,30 @@
+"""Run production control, diagnostic and TCP callbacks against a Linux register model."""
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+APP = Path(__file__).resolve().parent
+
+
+@unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc"), "requires Linux and cc")
+class ModelTest(unittest.TestCase):
+    def test_controller(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            include = Path(tmp)
+            (include / "lwip").mkdir()
+            # All simulated BSP declarations live in a single guarded header.
+            for name in ("board_layout.h", "platform_config.h", "xparameters.h", "xil_io.h",
+                         "xtime_l.h", "xil_cache.h", "xil_printf.h", "lwip/tcp.h"):
+                (include / name).write_text('#include "model.h"\n')
+            exe = include / "model"
+            subprocess.run([
+                "cc", "-Wall", "-Wextra", "-Werror", "-O2", "-no-pie",
+                "-I", str(include), "-I", str(APP), "-I", str(APP/"tests"),
+                "-I", str(APP.parent/"baremetal/include"), str(APP/"tests/model.c"),
+                *(str(APP/name) for name in ("banks.c", "commands.c", "diag.c", "network.c")),
+                "-Wl,--defsym,__aragatz_capture_base=0x10000000,--defsym,__aragatz_capture_limit=0x20000000",
+                "-o", str(exe)], check=True)
+            subprocess.run([str(exe)], check=True, timeout=10)

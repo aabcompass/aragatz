@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# Usage: ./scripts/build_capture.sh [vitis_workspace]
+# Usage: ./scripts/build_capture.sh [--control] [vitis_workspace]
 # ARM_GCC can override the compiler, e.g. ARM_GCC=/opt/Xilinx/.../arm-none-eabi-gcc.
 set -euo pipefail
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+control=0
+if [[ ${1:-} == --control ]]; then control=1; shift; fi
 ws=$(cd -- "${1:-$root/vitis_workspace}" && pwd)
 echo_src="$ws/lwip_test/src"
 platform=design_1_wrapper_1
@@ -12,6 +14,15 @@ inc="$bsp/bspinclude/include"
 lib="$bsp/bsplib/lib"
 app="$root/ps_sw/lwip_capture"
 out="$root/build/lwip_capture"
+
+name=aragatz_capture
+flags=()
+if ((control)); then
+    app="$root/ps_sw/control"
+    out="$root/build/control"
+    name=aragatz_control
+    flags+=(-Wl,--wrap=outbyte)
+fi
 
 cpu=(-mcpu=cortex-a9 -mfpu=vfpv3 -mfloat-abi=hard)
 names=(arm-none-eabi-gcc arm-xilinx-eabi-gcc)
@@ -75,7 +86,11 @@ mkdir -p -- "$out"
 stage=$(mktemp -d "$out/.compile.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 # Reserve Capture DDR in a private copy of the echo linker script.
-python3 -B - "$app" "$echo_src/lscript.ld" "$stage/lscript.ld" <<'PY'
+if ((control)); then
+    python3 -B "$app/layout.py" "$ws/$platform/export/$platform/hw/design_1_wrapper.xsa" "$inc/xparameters.h" "$echo_src/lscript.ld" "$stage"
+    sources=("$app"/*.c)
+else
+    python3 -B - "$app" "$echo_src/lscript.ld" "$stage/lscript.ld" <<'PY'
 from pathlib import Path
 import sys
 sys.path.insert(0, sys.argv[1])
@@ -83,7 +98,8 @@ from prepare_app import reserve
 Path(sys.argv[3]).write_text(reserve(Path(sys.argv[2]).read_text()))
 PY
 
-sources=("$app/capture.c" "$app/server.c")
+    sources=("$app/capture.c" "$app/server.c")
+fi
 for source in "$echo_src"/*.c; do
     [[ ${source##*/} == echo.c ]] || sources+=("$source")
 done
@@ -92,12 +108,12 @@ printf 'CC %s\nBSP %s\n' "$(command -v "$cc")" "$bsp"
 (
     cd -- "$stage"
     "$cc" "${cpu[@]}" -O2 -g -std=gnu11 \
-        -I "$inc" -I "$echo_src" -I "$root/ps_sw/baremetal/include" \
+        "${flags[@]}" -I "$stage" -I "$inc" -I "$echo_src" -I "$root/ps_sw/baremetal/include" \
         -specs="$echo_src/Xilinx.spec" -B"$lib/" -L "$lib" -T lscript.ld \
         "${sources[@]}" -Wl,--start-group -llwip4 -lxil -lgcc -lc -Wl,--end-group \
-        -Wl,--build-id=none,-Map=aragatz_capture.map -o aragatz_capture.elf
+        -Wl,--build-id=none,-Map="$name.map" -o "$name.elf"
     exec 9<"$out"
     flock -x 9
-    mv -- aragatz_capture.map aragatz_capture.elf "$out/"
+    mv -- "$name.map" "$name.elf" "$out/"
 )
-printf 'ELF %s/aragatz_capture.elf\n' "$out"
+printf 'ELF %s/%s.elf\n' "$out" "$name"

@@ -1,0 +1,60 @@
+#ifndef ARAGATZ_CONTROL_H
+#define ARAGATZ_CONTROL_H
+#include "aragatz_hw.h"
+#include "board_layout.h"
+#include "xtime_l.h"
+#include <stddef.h>
+
+#define BANK_SIZE 0x08000000U
+#define POOL_SIZE (2U * BANK_SIZE)
+#define FIRST_POOL 0x10000000U
+#define SCI_HEADER 0xc0dec035U
+#define MAX_PAYLOAD 4000000U
+#define WORK_BYTES 8192U
+#define RESPONSE_SIZE 3072U
+
+enum bank_state { FREE, PREPARE, ARMING, WRITING, HASHING, READY, SENDING, QUARANTINE };
+struct config { uint32_t frames, prev, events, triggers; };
+struct bank {
+    enum bank_state state;
+    uint32_t base, events, bytes, cursor, crc, accepted_at_arm;
+    unsigned long long seq;
+    struct config cfg;
+    char run[33];
+    XTime deadline;
+};
+struct channel {
+    uint32_t regs, pool, partial, partial_frames, last_complete, bank_stalls, fault, last_clear;
+    unsigned long long sequence;
+    unsigned number;
+    int enabled, stopping, accepted, waiting_free, active;
+    char run[33];
+    struct config cfg;
+    struct bank banks[2];
+};
+extern struct channel channels[];
+extern const size_t channel_count;
+extern const char *const bank_names[];
+static inline uint32_t rd(const struct channel *c, uint32_t reg) {
+    return Xil_In32((UINTPTR)c->regs + reg);
+}
+static inline void wr(const struct channel *c, uint32_t reg, uint32_t value) {
+    Xil_Out32((UINTPTR)c->regs + reg, value);
+}
+static inline uint32_t stride(struct config cfg) { return 128U + 768U * cfg.frames; }
+static inline XTime now_ticks(void) { XTime t; XTime_GetTime(&t); return t; }
+int layout_init(void);
+const char *validate_config(struct config cfg);
+const char *begin_run(struct channel *c, const char *token);
+void release_bank(struct bank *b);
+void stop_run(struct channel *c);
+void service_channels(void);
+void command(char *line, char out[RESPONSE_SIZE]);
+int parse_u32(const char *text, uint32_t *value);
+int diag_busy(void);
+void diag_service(void);
+const char *diag_start(struct channel *c);
+void diag_status(char *out);
+const char *log_control(unsigned argc, char **args, char *out);
+void log_service(void);
+#endif

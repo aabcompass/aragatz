@@ -1,0 +1,61 @@
+#ifndef ARAGATZ_TEST_MODEL_H
+#define ARAGATZ_TEST_MODEL_H
+#include <stdint.h>
+typedef uint16_t u16_t;
+typedef int err_t;
+struct pbuf {u16_t tot_len; const unsigned char *data;};
+struct tcp_pcb;
+typedef err_t (*recvfn)(void*,struct tcp_pcb*,struct pbuf*,err_t);
+typedef err_t (*sentfn)(void*,struct tcp_pcb*,u16_t);
+typedef err_t (*acceptfn)(void*,struct tcp_pcb*,err_t);
+typedef void (*errfn)(void*,err_t);
+struct tcp_pcb {recvfn recv;sentfn sent;errfn err;acceptfn accept;void *arg;};
+enum {ERR_OK=0,ERR_MEM=-1,ERR_BUF=-2,ERR_ABRT=-13,TCP_WRITE_FLAG_COPY=1};
+#define IP_ADDR_ANY 0
+#define tcp_arg(p,v) ((p)->arg=(v))
+#define tcp_recv(p,v) ((p)->recv=(v))
+#define tcp_err(p,v) ((p)->err=(v))
+#define tcp_sent(p,v) ((p)->sent=(v))
+#define tcp_accept(p,v) ((p)->accept=(v))
+#define tcp_mss(p) 1460
+void tcp_abort(struct tcp_pcb*);
+err_t tcp_close(struct tcp_pcb*);
+struct tcp_pcb *tcp_new(void),*tcp_listen(struct tcp_pcb*);
+err_t tcp_bind(struct tcp_pcb*,void*,u16_t);
+void tcp_recved(struct tcp_pcb*,u16_t);
+u16_t pbuf_copy_partial(struct pbuf*,void*,u16_t,u16_t);
+void pbuf_free(struct pbuf*);
+err_t tcp_write(struct tcp_pcb*,const void*,u16_t,int);
+err_t tcp_output(struct tcp_pcb*);
+u16_t tcp_sndbuf(struct tcp_pcb*);
+
+#define AR_CAPTURE_BASES XPAR_CAMERA_CAPTURE_BD_0_BASEADDR
+#define AR_CAPTURE_HP_LOW 0U
+#define AR_CAPTURE_HP_HIGH 0x1fffffffU
+#define AR_CAPTURE_HP_PORT 0
+#define AR_CLOCK "ticks"
+#define AR_GTU_NS 0U
+#define XPAR_CAMERA_CAPTURE_BD_0_BASEADDR 0x40000000
+#define XPAR_CAMERA_CAPTURE_BD_0_HIGHADDR 0x4000ffff
+#define XPAR_CAMERA_TEST_GEN_BD_0_BASEADDR 0x40010000
+#define XPAR_CAMERA_TEST_GEN_BD_0_HIGHADDR 0x4001ffff
+#define XPAR_PS7_DDR_0_S_AXI_BASEADDR 0x00100000
+#define XPAR_PS7_DDR_0_S_AXI_HIGHADDR 0x3fffffff
+#define XPAR_PS7_UART_0_BASEADDR 0xe0000000
+#define STDIN_BASEADDRESS XPAR_PS7_UART_0_BASEADDR
+#define XPAR_XEMACPS_0_BASEADDR 0xe000b000
+#include <stdint.h>
+typedef uintptr_t UINTPTR;
+typedef intptr_t INTPTR;
+uint32_t Xil_In32(UINTPTR);
+void Xil_Out32(UINTPTR, uint32_t);
+#include <stdint.h>
+typedef uint64_t XTime;
+void XTime_GetTime(XTime *);
+#define COUNTS_PER_SECOND 1000000
+#define PLATFORM_EMAC_BASEADDR XPAR_XEMACPS_0_BASEADDR
+void Xil_DCacheFlushRange(INTPTR, uint32_t);
+void Xil_DCacheInvalidateRange(INTPTR, uint32_t);
+#include <stdio.h>
+#define xil_printf printf
+#endif

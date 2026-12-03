@@ -1,0 +1,195 @@
+#include "control.h"
+#include "platform_config.h"
+#include "xil_printf.h"
+#include "lwip/tcp.h"
+#include <stdio.h>
+#include <string.h>
+
+#if !defined(PLATFORM_EMAC_BASEADDR) || !defined(XPAR_XEMACPS_0_BASEADDR) || PLATFORM_EMAC_BASEADDR != XPAR_XEMACPS_0_BASEADDR
+#error "Use the Aragatz echo BSP for GEM0"
+#endif
+enum phase { REQUEST, LINE, BODY, VERDICT };
+struct session {
+    struct tcp_pcb *pcb;
+    struct bank *bank;
+    enum phase phase;
+    char input[512], header[RESPONSE_SIZE+2];
+    unsigned used, header_size;
+    uint32_t queued, acked;
+    int verified;
+    XTime touched;
+};
+static struct session ctl,data;
+static unsigned turn;
+static int online;
+
+static void lost(void *arg,err_t e)
+{
+    (void)e;
+    struct session *s=arg;
+    if(s->bank) {
+        s->bank->state=READY;
+        s->bank=NULL;
+    }
+    s->pcb=NULL;
+}
+static err_t drop(struct session *s)
+{
+    tcp_abort(s->pcb);
+    if(s->pcb) lost(s,ERR_ABRT);
+    return ERR_ABRT;
+}
+static void reply(struct session *s,const char *msg,enum phase phase)
+{
+    if(msg) snprintf(s->header,sizeof s->header,"%s",msg);
+    s->header_size=strlen(s->header);
+    s->header[s->header_size++]='\n';
+    s->queued=0; s->acked=0; s->phase=phase;
+}
+static struct bank *oldest(struct channel *c)
+{
+    struct bank *first=NULL;
+    for(unsigned j=0;j<2;j++) {
+        struct bank *b=&c->banks[j];
+        if(b->state!=READY && b->state!=HASHING) continue;
+        if(!first || b->seq<first->seq) first=b;
+    }
+    return first && first->state==READY ? first : NULL;
+}
+static void next(struct session *s,uint32_t mask)
+{
+    for(unsigned i=0;i<channel_count;i++) {
+        unsigned k=(turn+i)%channel_count;
+        if(!(mask&(1U<<k))) continue;
+        struct bank *b=oldest(&channels[k]);
+        if(!b) continue;
+        turn=(k+1)%channel_count; s->bank=b; b->state=SENDING;
+        snprintf(s->header,sizeof s->header,
+                 "BANK v=2 board=1 channel=%u run=%s seq=%llu bytes=%u events=%u frames=%u prev=%u triggers=%u crc=%u clock=%s gtu_ns=%u",
+                 k+1,b->run,b->seq,b->bytes,b->events,b->cfg.frames,b->cfg.prev,b->cfg.triggers,b->crc,AR_CLOCK,AR_GTU_NS);
+        reply(s,NULL,BODY); return;
+    }
+    reply(s,"EMPTY",LINE);
+}
+static int process(struct session *s)
+{
+    if(s->phase==REQUEST && s==&ctl) { command(s->input,s->header); reply(s,NULL,LINE); return 1; }
+    if(s->phase==REQUEST) {
+        uint32_t mask;
+        unsigned installed=(1U<<channel_count)-1;
+        if(!strcmp(s->input,"NEXT ALL")) next(s,installed);
+        else if(!strncmp(s->input,"NEXT ",5) && parse_u32(s->input+5,&mask) && mask && mask<=7) {
+            if(mask&~installed) reply(s,"ERR NO_DEVICE",LINE);
+            else next(s,mask);
+        }
+        else reply(s,"ERR REQUEST",LINE);
+        return 1;
+    }
+    if(s->phase!=VERDICT || s->verified) return 0;
+    char expect[80];
+    snprintf(expect,sizeof expect,"ACK %s %llu %u",s->bank->run,s->bank->seq,s->bank->crc);
+    if(strcmp(expect,s->input)) return 0;
+    s->verified=1;
+    return 1;
+}
+static err_t receive(void *arg,struct tcp_pcb *pcb,struct pbuf *p,err_t e)
+{
+    struct session *s=arg;
+    if(!p) return s->phase==LINE || s->verified ? ERR_OK : drop(s);
+    unsigned n=p->tot_len;
+    int ok=e==ERR_OK && n<sizeof s->input-s->used &&
+        pbuf_copy_partial(p,s->input+s->used,n,0)==n;
+    if(ok) tcp_recved(pcb,n);
+    pbuf_free(p);
+    if(!ok) return drop(s);
+    unsigned end=s->used+n;
+    for(unsigned i=s->used;i<end;i++) {
+        unsigned char c=s->input[i];
+        if(c=='\n' && i==end-1) {
+            s->input[i]=0; s->used=0;
+            s->touched=now_ticks();
+            return process(s) ? ERR_OK : drop(s);
+        }
+        if(c<32 || c>126) return drop(s);
+    }
+    s->used=end; s->touched=now_ticks(); return ERR_OK;
+}
+static err_t sent(void *arg,struct tcp_pcb *pcb,u16_t len)
+{
+    (void)pcb;
+    struct session *s=arg;
+    s->acked+=len; s->touched=now_ticks(); return ERR_OK;
+}
+static err_t accept_peer(void *arg,struct tcp_pcb *pcb,err_t e)
+{
+    struct session *s=arg;
+    if(!pcb) return e;
+    if(e!=ERR_OK || s->pcb) { tcp_abort(pcb); return ERR_ABRT; }
+    memset(s,0,sizeof *s); s->pcb=pcb; s->touched=now_ticks();
+    tcp_arg(pcb,s); tcp_recv(pcb,receive); tcp_sent(pcb,sent); tcp_err(pcb,lost);
+    return ERR_OK;
+}
+static struct tcp_pcb *listen_on(unsigned port,struct session *s)
+{
+    struct tcp_pcb *p=tcp_new(),*listener=NULL;
+    if(p && tcp_bind(p,IP_ADDR_ANY,port)==ERR_OK) listener=tcp_listen(p);
+    if(!listener) { if(p) tcp_close(p); return NULL; }
+    tcp_arg(listener,s); tcp_accept(listener,accept_peer);
+    return listener;
+}
+static void pump(struct session *s)
+{
+    struct tcp_pcb *pcb=s->pcb;
+    if(!pcb) return;
+    if(now_ticks()-s->touched>=120ULL*COUNTS_PER_SECOND) { drop(s); return; }
+    if(s->phase==REQUEST) return;
+    if(s->phase==VERDICT && s->verified && s->acked==s->queued) {
+        xil_printf("run %s bank_lo=%u bytes=%u verified\r\n",s->bank->run,(unsigned)s->bank->seq,s->bank->bytes);
+        release_bank(s->bank); s->bank=NULL;
+        reply(s,"OK",LINE);
+    }
+    uint32_t total=s->header_size+(s->bank?s->bank->bytes:0);
+    for(unsigned i=0;i<8 && s->queued<total;i++) {
+        const void *ptr;
+        uint32_t n=total-s->queued;
+        if(s->queued<s->header_size) { ptr=s->header+s->queued; n=s->header_size-s->queued; }
+        else ptr=(void *)(UINTPTR)(s->bank->base+(s->queued-s->header_size));
+        if(n>tcp_mss(pcb)) n=tcp_mss(pcb);
+        if(n>tcp_sndbuf(pcb)) n=tcp_sndbuf(pcb);
+        if(!n) break;
+        err_t e=tcp_write(pcb,ptr,(u16_t)n,TCP_WRITE_FLAG_COPY);
+        if(e==ERR_MEM || e==ERR_BUF) break;
+        if(e!=ERR_OK) { drop(s); return; }
+        s->queued+=n;
+    }
+    if(s->phase==BODY && s->queued==total) s->phase=VERDICT;
+    if(s->queued>s->acked) {
+        err_t e=tcp_output(pcb);
+        if(e!=ERR_OK && e!=ERR_MEM && e!=ERR_BUF) { drop(s); return; }
+        if(e!=ERR_OK) return;
+    }
+    if(s->phase==LINE && s->queued==total) {
+        tcp_arg(pcb,NULL); tcp_recv(pcb,NULL); tcp_sent(pcb,NULL); tcp_err(pcb,NULL);
+        if(tcp_close(pcb)==ERR_MEM) {
+            tcp_arg(pcb,s); tcp_recv(pcb,receive); tcp_sent(pcb,sent); tcp_err(pcb,lost);
+            return;
+        }
+        s->pcb=NULL;
+    }
+}
+void print_app_header(void) { xil_printf("Aragatz control and science data v2\r\n"); }
+int start_application(void)
+{
+    if(!layout_init()) { xil_printf("Capture map/IP mismatch\r\n"); return -1; }
+    struct tcp_pcb *listener=listen_on(5002,&ctl);
+    if(!listener) return -1;
+    if(!listen_on(5003,&data)) { tcp_close(listener); return -1; }
+    online=1;
+    xil_printf("Control TCP 5002, data TCP 5003\r\n");
+    return 0;
+}
+int transfer_data(void)
+{
+    if(online) { service_channels(); pump(&ctl); pump(&data); log_service(); }
+    return 0;
+}
