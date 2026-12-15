@@ -13,7 +13,8 @@ extern int transfer_data(void);
 static const uint32_t capture_bases[] = {AR_CAPTURE_BASES};
 static uint32_t registers[3][64],genr[64];
 static int alias, queued, closed, throttle, flushes, invalidates;
-static unsigned char tx[330000];
+static int hold_end;
+static unsigned char tx[3200000 + RESPONSE_SIZE];
 static struct tcp_pcb ports[2];
 static struct udp_pcb logger;
 static struct pbuf packet;
@@ -48,7 +49,22 @@ err_t udp_sendto(struct udp_pcb *pcb,struct pbuf *p,const ip_addr_t *ip,u16_t po
     return send_result;
 }
 void XTime_GetTime(XTime *t){static XTime time;*t=++time;}
-void Xil_DCacheFlushRange(INTPTR addr,uint32_t n){assert(addr>=FIRST_POOL&&n%128==0);flushes++;}
+void Xil_DCacheFlushRange(INTPTR addr, uint32_t n)
+{
+    assert(addr >= FIRST_POOL && n && n <= WORK_BYTES && n % 128 == 0);
+    ++flushes;
+    if (diag_busy()) return;
+    unsigned number = (addr - FIRST_POOL) / POOL_SIZE;
+    assert(number < channel_count);
+    struct channel *c = &channels[number];
+    assert(c->enabled && c->active >= 0);
+    unsigned slot = (addr - c->pool) / c->slot_bytes;
+    assert(slot < c->capacity && addr + n <= c->pool + (slot + 1) * c->slot_bytes);
+    /* No maintenance on a PL writer or on an unacknowledged bank. */
+    for (unsigned i = 0; i < c->used; ++i) {
+        if (slot == slot_index(c, i)) assert(c->banks[slot].state == PREPARE);
+    }
+}
 void Xil_DCacheInvalidateRange(INTPTR addr,uint32_t n){assert(addr>=FIRST_POOL&&n%128==0);invalidates++;}
 uint32_t Xil_In32(UINTPTR a) {
     for (unsigned i=0; i<channel_count; i++)
@@ -88,8 +104,15 @@ void Xil_Out32(UINTPTR a,uint32_t value) {
         assert(i<channel_count);
         uint32_t *r=registers[i];
         if (a!=capture_bases[i]) r[(a-capture_bases[i])/4]=value;
-        else if(value==CAP_CMD_START){ r[CAP_STATUS/4]=CAP_STATE_FILL; r[CAP_RUN_FRAGMENTS/4]=0;}
-        else if(value==CAP_CMD_STOP && r[CAP_STATUS/4]!=CAP_STATE_AFTER) r[CAP_STATUS/4]=CAP_STATE_IDLE;
+        else if(value==CAP_CMD_START){
+            assert((r[CAP_STATUS/4] & 0x11fU) == CAP_STATE_IDLE);
+            r[CAP_STATUS/4]=CAP_STATE_FILL;
+            r[CAP_RUN_FRAGMENTS/4]=0;
+        }
+        else if(value==CAP_CMD_STOP && r[CAP_STATUS/4]!=CAP_STATE_AFTER) {
+            if (hold_end && r[CAP_STATUS/4] == CAP_STATE_END) return;
+            r[CAP_STATUS/4]=CAP_STATE_IDLE;
+        }
         else if(value==CAP_CMD_CLEAR_ERROR) r[CAP_ERRORS/4]=0;
     }
 }
@@ -144,7 +167,7 @@ static void feed(struct tcp_pcb*p,const char*s){struct pbuf buf={strlen(s),(cons
 static void wait_write(void)
 {
     struct channel *c = &channels[0];
-    for (int i=0; i<64; i++) {
+    for (unsigned i=0; i<c->slot_bytes / WORK_BYTES + 5; i++) {
         transfer_data();
         if (c->active >= 0 && c->banks[c->active].state == WRITING) return;
     }
@@ -177,7 +200,7 @@ static void consume(unsigned number, unsigned expected_events)
     open_data(&peer);
     feed(&peer,"NEXT ALL\n");
     assert(b->state==SENDING);
-    for (unsigned i=0; i<40; ++i) {
+    for (unsigned i=0; i<sizeof tx / tcp_mss(&peer) + 2; ++i) {
         int before=queued;
         transfer_data();
         if (queued==before) break;
@@ -215,11 +238,20 @@ static void check_ring(void)
     feed(&peer,"NEXT 1\n");
     transfer_data();
     assert(queued==6 && !memcmp(tx,"EMPTY\n",6));
+    assert(c->prepared_bytes == 2 * WORK_BYTES);
     event(99);
+    hold_end = 1;
+    transfer_data();
+    assert(c->active < 0 && c->used == 1 && c->prepared_bytes == 2 * WORK_BYTES);
+    hold_end = 0;
     transfer_data();
     assert(c->banks[837].state==HASHING && c->checked==0);
+    assert(c->active==0 && c->banks[0].state==PREPARE);
+    assert(c->banks[0].cursor==3 * WORK_BYTES);
     wait_write();
-    assert(c->banks[837].state==READY && c->active==0 && CREG(CAP_MEM_ADDR)==FIRST_POOL);
+    assert(c->active==0 && CREG(CAP_MEM_ADDR)==FIRST_POOL);
+    transfer_data();
+    assert(c->banks[837].state==READY);
     for (unsigned i=0; i<12; ++i) event(i);
     CREG(CAP_TRIG_ACCEPTED)++;
     CREG(CAP_LAST_STATUS)=2;
@@ -233,6 +265,7 @@ static void check_ring(void)
     CREG(CAP_STATUS)=CAP_STATE_FILL;
     for (int i=0; i<8; i++) transfer_data();
     assert(!c->stopping && !c->enabled && c->active<0 && c->partial_frames==1);
+    assert(!c->prepared_bytes);
     assert(c->used==2 && c->checked==2 && c->banks[0].bytes==38400);
     char request[]="ddr banks 1 1 1", response[RESPONSE_SIZE];
     command(request,response);
@@ -270,11 +303,54 @@ static void check_ring(void)
     CREG(CAP_ERRORS)=1;
     CREG(CAP_STATUS)=CAP_STATE_IDLE;
     transfer_data();
-    assert(tail_bank(c)->state==QUARANTINE);
+    assert(tail_bank(c)->state==QUARANTINE && !c->prepared_bytes);
     cmd("capture 1 clear-errors","OK");
     assert(c->used==1 && c->banks[2].state==READY);
     consume(1,1);
     assert(!c->used && !c->checked);
+}
+
+static void check_prepared_wrap(void)
+{
+    struct channel *c = &channels[0];
+    cmd("capture 1 configure N_FRAMES 4 N_PREV 2 N_FRAGMENTS 1000", "OK");
+    assert(c->capacity == 83 && c->slot_bytes == 3200000);
+    c->head = 82;
+    const unsigned chunks = (c->slot_bytes + WORK_BYTES - 1) / WORK_BYTES;
+    int before = flushes;
+    cmd("capture 1 start 44444444444444444444444444444444", "OK");
+    wait_write();
+    unsigned long long seq = c->sequence;
+    for (unsigned i = 0; i < 1000; ++i) {
+        transfer_data();
+        event(i);
+    }
+    assert(c->used == 1 && c->active == 82 && c->sequence == seq);
+    assert(c->prepared_bytes == c->slot_bytes && flushes - before == (int)(2 * chunks));
+    assert(CREG(CAP_MEM_ADDR) == FIRST_POOL + 82 * c->slot_bytes);
+    CREG(CAP_STATUS) |= 0x100U;  /* END with an outstanding AXI write */
+    transfer_data();
+    assert(c->active == 82 && !c->checked);
+    CREG(CAP_STATUS) = CAP_STATE_END;
+    transfer_data();
+    assert(c->active == 0 && c->sequence == seq + 1 && c->used == 2);
+    assert(CREG(CAP_MEM_ADDR) == FIRST_POOL && CREG(CAP_STATUS) == CAP_STATE_FILL);
+    assert(flushes - before == (int)(2 * chunks) && c->banks[82].state == HASHING);
+    struct tcp_pcb peer;
+    open_data(&peer);
+    feed(&peer, "NEXT 1\n");
+    transfer_data();
+    assert(queued == 6 && !memcmp(tx, "EMPTY\n", 6));
+    for (unsigned i = 0; i < chunks; ++i) transfer_data();
+    assert(c->active == 0 && c->used == 2 && c->checked == 1);
+    consume(1, 1000);
+    assert(c->prepared_bytes == c->slot_bytes && c->head == 0 && c->used == 1);
+    cmd("capture 1 stop", "OK");
+    transfer_data();
+    transfer_data();
+    assert(c->active < 0 && !c->prepared_bytes);
+    assert(!c->used && c->head == 0);
+    puts("PASS: prepared slot 82 to 0, START before CRC, STOP, verified transfer and ACK");
 }
 
 static void check_three_channels(void)
@@ -321,7 +397,8 @@ int main(void){
         return 0;
     }
     check_udp();
-    cmd("info","OK board=1"); cmd("capture 2 start x","ERR NO_DEVICE");
+    cmd("info","OK board=1 protocol=2 firmware=control-3.1 channels=1");
+    cmd("capture 2 start x","ERR NO_DEVICE");
     cmd("diag hp0 1","OK");cmd("gen start","ERR BUSY"); for(int i=0;i<200;i++)transfer_data(); cmd("diag status","OK state=pass");
     alias=1;cmd("diag hp0 1","OK");for(int i=0;i<200;i++) transfer_data();cmd("diag status","OK state=failed");
     assert(channels[0].fault); alias=0;cmd("capture 1 clear-errors","OK");
@@ -346,5 +423,6 @@ int main(void){
     p.sent(p.arg,&p,total);transfer_data();assert(channels[0].banks[0].state==FREE && closed);
     assert(queued==total+3 && !memcmp(tx+total,"OK\n",3));assert(invalidates && flushes);
     check_ring();
+    check_prepared_wrap();
     puts("PASS: HP0 model 19 probes; bit-27 alias rejected; STOP, independent banks, replay, TCP and durable reader ACK");
 }

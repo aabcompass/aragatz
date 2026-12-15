@@ -95,6 +95,7 @@ void clear_quarantine(struct channel *c)
 void stop_run(struct channel *c)
 {
     c->enabled=0; c->waiting_free=0;
+    c->prepared_bytes=0;
     if (c->active>=0) c->stopping=1;
 }
 
@@ -103,6 +104,7 @@ static void fault(struct channel *c, struct bank *b, uint32_t reason)
     log_printf("d%u fault=%x status=%x errors=%x\r\n",c->number,(unsigned)reason,
                (unsigned)rd(c,CAP_STATUS),(unsigned)rd(c,CAP_ERRORS));
     b->state=QUARANTINE; c->fault=reason; c->enabled=0; c->stopping=0; c->active=-1;
+    c->prepared_bytes=0;
 }
 
 static void arm(struct channel *c, struct bank *b)
@@ -144,37 +146,64 @@ static void finish(struct channel *c, struct bank *b, unsigned state)
     c->active=-1; c->stopping=0;
 }
 
+static uint32_t flush_chunk(uint32_t base, uint32_t cursor, uint32_t size)
+{
+    uint32_t n = size - cursor;
+    if (n > WORK_BYTES) n = WORK_BYTES;
+    if (n) Xil_DCacheFlushRange((INTPTR)(base + cursor), n);
+    return cursor + n;
+}
+
+static void prepare_active(struct channel *c, struct bank *b)
+{
+    b->cursor = flush_chunk(b->base, b->cursor, b->bytes);
+    if (b->cursor == b->bytes) arm(c, b);
+}
+
+static void start_next(struct channel *c, uint32_t status)
+{
+    if ((status & 15U) == CAP_STATE_END) {
+        wr(c, CAP_COMMAND, CAP_CMD_STOP);
+        status = rd(c, CAP_STATUS);
+        if ((status & 15U) == CAP_STATE_END) return;
+    }
+    if ((status & 15U) != CAP_STATE_IDLE || rd(c, CAP_ERRORS)) {
+        c->fault = 1;
+        stop_run(c);
+        return;
+    }
+    if (status & 0x110U) return;
+    if (c->used == c->capacity) {
+        if (!c->waiting_free) ++c->bank_stalls;
+        c->waiting_free = 1;
+        return;
+    }
+    c->waiting_free = 0;
+    c->active = slot_index(c, c->used);
+    ++c->used;
+    struct bank *next = &c->banks[c->active];
+    *next = (struct bank){
+        .state = PREPARE, .base = c->pool + c->active * c->slot_bytes,
+        .cfg = c->cfg, .bytes = c->slot_bytes, .seq = ++c->sequence,
+        .cursor = c->prepared_bytes
+    };
+    c->prepared_bytes = 0;
+    memcpy(next->run, c->run, sizeof next->run);
+    prepare_active(c, next);
+}
+
 static void step(struct channel *c)
 {
     uint32_t status=rd(c,CAP_STATUS), state=status&15U;
-    if (c->enabled && c->active<0) {
-        if (state==CAP_STATE_END) { wr(c,CAP_COMMAND,CAP_CMD_STOP); return; }
-        if (state!=CAP_STATE_IDLE || rd(c,CAP_ERRORS)) { c->fault=1; c->enabled=0; return; }
-        if (c->used == c->capacity) {
-            if (!c->waiting_free) ++c->bank_stalls;
-            c->waiting_free = 1;
-            return;
-        }
-        c->waiting_free = 0;
-        c->active = slot_index(c, c->used);
-        ++c->used;
-        struct bank *next = &c->banks[c->active];
-        *next = (struct bank){
-            .state = PREPARE, .base = c->pool + c->active * c->slot_bytes,
-            .cfg = c->cfg, .bytes = c->slot_bytes, .seq = ++c->sequence
-        };
-        memcpy(next->run, c->run, sizeof next->run);
+    if (c->active<0) {
+        if (c->enabled) start_next(c, status);
+        return;
     }
-    if (c->active<0) return;
     struct bank *b=&c->banks[c->active];
     if (rd(c,CAP_ERRORS) || state==CAP_STATE_ERROR) { fault(c,b,1); return; }
     if (b->state==PREPARE) {
         if (c->stopping) { discard_tail(c); c->active=-1; c->stopping=0; return; }
-        uint32_t n=b->bytes-b->cursor;
-        if (n>WORK_BYTES) n=WORK_BYTES;
-        Xil_DCacheFlushRange((INTPTR)(b->base+b->cursor),n);
-        b->cursor+=n;
-        if (b->cursor==b->bytes) arm(c,b);
+        prepare_active(c, b);
         return;
     }
     if (b->state==ARMING) {
@@ -185,7 +214,9 @@ static void step(struct channel *c)
         b->state=WRITING; c->accepted=1;
     }
     if ((state==CAP_STATE_END || (c->stopping && state==CAP_STATE_IDLE)) && !(status&0x110U)) {
-        finish(c,b,state); return;
+        finish(c,b,state);
+        if (c->enabled) start_next(c, status);
+        return;
     }
     /* AFTER does not latch STOP. Retry at the next receptive state if a
      * transition raced the register write; bit 5 means STOP is pending. */
@@ -197,9 +228,17 @@ static void step(struct channel *c)
 void service_channels(void)
 {
     if (diag_busy()) { diag_service(); return; }
+    /* Give all writers the opportunity to restart before processing any CRC. */
+    for (unsigned i=0;i<channel_count;i++) step(&channels[i]);
     for (unsigned i=0;i<channel_count;i++) {
         struct channel *c=&channels[i];
-        step(c);
+        /* Prepare only unowned DDR. Keep the slot out of the FIFO until START
+         * needs it, even when the current writer is waiting for a trigger. */
+        if (c->enabled && c->active >= 0 && c->banks[c->active].state == WRITING &&
+            c->used < c->capacity && c->prepared_bytes < c->slot_bytes) {
+            uint32_t base = c->pool + slot_index(c, c->used) * c->slot_bytes;
+            c->prepared_bytes = flush_chunk(base, c->prepared_bytes, c->slot_bytes);
+        }
         /* Bound work per main-loop iteration independently of queue depth. */
         if (c->checked == c->used) continue;
         struct bank *b = &c->banks[slot_index(c, c->checked)];

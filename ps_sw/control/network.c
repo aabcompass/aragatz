@@ -176,7 +176,7 @@ static void pump(struct session *s)
         s->pcb=NULL;
     }
 }
-void print_app_header(void) { xil_printf("Aragatz control v3.0, science data v2\r\n"); }
+void print_app_header(void) { xil_printf("Aragatz control v" CONTROL_VERSION ", science data v2\r\n"); }
 int start_application(void)
 {
     if(!layout_init()) { xil_printf("Capture map/IP mismatch\r\n"); return -1; }

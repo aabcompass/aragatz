@@ -5,6 +5,7 @@
 #include "xtime_l.h"
 #include <stddef.h>
 
+#define CONTROL_VERSION "3.1"
 #define POOL_SIZE 0x10000000U
 #define MAX_BANK_BYTES (POOL_SIZE / 2U)
 /* The smallest legal bank consists of a single two-frame event. */
@@ -36,6 +37,9 @@ struct channel {
     /* FIFO from head: checked (including in-flight), pending CRC, optional
      * active/faulted tail. Each channel has at most one PL writer. */
     uint32_t slot_bytes, capacity, head, used, checked;
+    /* Flushed prefix of the first free slot. ACK moves head and reduces used
+     * together, so slot_index(c, c->used) stays fixed until we claim it. */
+    uint32_t prepared_bytes;
     struct bank banks[MAX_BANKS];
 };
 extern struct channel channels[];
