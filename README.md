@@ -1,5 +1,7 @@
 # Aragatz FPGA Project
 
+[Память DDR в Control 3.1 — адреса, очередь, STOP, восстановление и метки времени](docs/ddr.md)
+
 [Aragatz Control v3, кольцевые очереди DDR, выдача научных файлов по протоколу v2 и UDP](ps_sw/control/README.md)
 
 [Выгрузка завершённого захвата по PS Ethernet, запуск echo и измерение скорости](ps_sw/lwip_capture/README.md)
