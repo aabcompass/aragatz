@@ -1,11 +1,18 @@
 #!/usr/bin/env bash
-# Usage: ./scripts/build_capture.sh [--control] [vitis_workspace]
+# Usage: ./scripts/build_capture.sh [--control|--hw-tests] [vitis_workspace]
 # ARM_GCC can override the compiler, e.g. ARM_GCC=/opt/Xilinx/.../arm-none-eabi-gcc.
 set -euo pipefail
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-control=0
-if [[ ${1:-} == --control ]]; then control=1; shift; fi
+mode=capture
+case ${1:-} in
+    --control)  mode=control; shift ;;
+    --hw-tests) mode=hw-tests; shift ;;
+esac
+if (( $# > 1 )) || [[ ${1:-} == --* ]]; then
+    echo "Usage: $0 [--control|--hw-tests] [vitis_workspace]" >&2
+    exit 2
+fi
 ws=$(cd -- "${1:-$root/vitis_workspace}" && pwd)
 echo_src="$ws/lwip_test/src"
 platform=design_1_wrapper_1
@@ -17,11 +24,16 @@ out="$root/build/lwip_capture"
 
 name=aragatz_capture
 flags=()
-if ((control)); then
+if [[ $mode == control ]]; then
     app="$root/ps_sw/control"
     out="$root/build/control"
     name=aragatz_control
     flags+=(-Wl,--wrap=outbyte)
+elif [[ $mode == hw-tests ]]; then
+    app="$root/ps_sw/baremetal"
+    out="$root/build/hw_tests"
+    name=aragatz_hw_tests
+    flags+=(-DARAGATZ_AUTORUN=0 -I "$app/tests")
 fi
 
 cpu=(-mcpu=cortex-a9 -mfpu=vfpv3 -mfloat-abi=hard)
@@ -77,8 +89,13 @@ if [[ -z "$cc" ]]; then
     fi
     exit 1
 fi
-for file in "$echo_src"/{main.c,platform_zynq.c,lscript.ld,Xilinx.spec} \
-            "$inc"/{xparameters.h,lwipopts.h,lwip/tcp.h} "$lib"/{libxil.a,liblwip4.a,xil-crt0.o}; do
+required=("$echo_src"/{lscript.ld,Xilinx.spec} "$inc/xparameters.h" "$lib"/{libxil.a,xil-crt0.o})
+libraries=(-lxil -lgcc -lc)
+if [[ $mode != hw-tests ]]; then
+    required+=("$echo_src"/{main.c,platform_zynq.c} "$inc"/{lwipopts.h,lwip/tcp.h} "$lib/liblwip4.a")
+    libraries=(-llwip4 "${libraries[@]}")
+fi
+for file in "${required[@]}"; do
     [[ -f "$file" ]] || { echo "Missing file from the working echo project: $file" >&2; exit 1; }
 done
 
@@ -86,11 +103,11 @@ mkdir -p -- "$out"
 stage=$(mktemp -d "$out/.compile.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 # Reserve Capture DDR in a private copy of the echo linker script.
-if ((control)); then
+if [[ $mode == control ]]; then
     python3 -B "$app/layout.py" "$ws/$platform/export/$platform/hw/design_1_wrapper.xsa" "$inc/xparameters.h" "$echo_src/lscript.ld" "$stage"
     sources=("$app"/*.c)
 else
-    python3 -B - "$app" "$echo_src/lscript.ld" "$stage/lscript.ld" <<'PY'
+    python3 -B - "$root/ps_sw/lwip_capture" "$echo_src/lscript.ld" "$stage/lscript.ld" <<'PY'
 from pathlib import Path
 import sys
 sys.path.insert(0, sys.argv[1])
@@ -98,11 +115,17 @@ from prepare_app import reserve
 Path(sys.argv[3]).write_text(reserve(Path(sys.argv[2]).read_text()))
 PY
 
-    sources=("$app/capture.c" "$app/server.c")
+    if [[ $mode == hw-tests ]]; then
+        sources=("$app/main.c" "$app/tests/hw_tests.c" "$app/tests/ddr_tests.c")
+    else
+        sources=("$app/capture.c" "$app/server.c")
+    fi
 fi
-for source in "$echo_src"/*.c; do
-    [[ ${source##*/} == echo.c ]] || sources+=("$source")
-done
+if [[ $mode != hw-tests ]]; then
+    for source in "$echo_src"/*.c; do
+        [[ ${source##*/} == echo.c ]] || sources+=("$source")
+    done
+fi
 
 printf 'CC %s\nBSP %s\n' "$(command -v "$cc")" "$bsp"
 (
@@ -110,7 +133,7 @@ printf 'CC %s\nBSP %s\n' "$(command -v "$cc")" "$bsp"
     "$cc" "${cpu[@]}" -O2 -g -std=gnu11 \
         "${flags[@]}" -I "$stage" -I "$inc" -I "$echo_src" -I "$root/ps_sw/baremetal/include" \
         -specs="$echo_src/Xilinx.spec" -B"$lib/" -L "$lib" -T lscript.ld \
-        "${sources[@]}" -Wl,--start-group -llwip4 -lxil -lgcc -lc -Wl,--end-group \
+        "${sources[@]}" -Wl,--start-group "${libraries[@]}" -Wl,--end-group \
         -Wl,--build-id=none,-Map="$name.map" -o "$name.elf"
     exec 9<"$out"
     flock -x 9

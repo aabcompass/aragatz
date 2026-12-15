@@ -10,6 +10,7 @@ int aragatz_test_stop_restart(void);
 int aragatz_test_recovery(void);
 int aragatz_test_long(void);
 int aragatz_test_ddr(void);
+int aragatz_test_live_ddr(void);
 int aragatz_test_repeat(void);
 int aragatz_test_endurance(void);
 int aragatz_test_rate_sweep(void);

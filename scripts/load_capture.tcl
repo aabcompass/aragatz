@@ -1,16 +1,20 @@
-# Run from a terminal: xsdb scripts/load_capture.tcl ?--cold? ?--control?
+# Run from a terminal: xsdb scripts/load_capture.tcl ?--cold? ?--control|--hw-tests?
 # Default: replace the CPU0 application on an initialized Aragatz board.
 # --cold: reset the system and configure PL and PS from the exported platform.
-set usage "Usage: xsdb scripts/load_capture.tcl ?--cold? ?--control?"
+set usage "Usage: xsdb scripts/load_capture.tcl ?--cold? ?--control|--hw-tests?"
 if {$argv eq "--help" || $argv eq "-h"} {
     puts $usage
     exit 0
 }
 foreach opt $argv {
-    if {$opt ni {--cold --control}} {
+    if {$opt ni {--cold --control --hw-tests}} {
         puts stderr $usage
         exit 2
     }
+}
+if {"--control" in $argv && "--hw-tests" in $argv} {
+    puts stderr $usage
+    exit 2
 }
 set cold [expr {"--cold" in $argv}]
 set root [file dirname [file dirname [file normalize [info script]]]]
@@ -19,6 +23,9 @@ set banner "Listening on TCP 5001"
 if {"--control" in $argv} {
     set elf [file join $root build control aragatz_control.elf]
     set banner "Control TCP 5002, data TCP 5003"
+} elseif {"--hw-tests" in $argv} {
+    set elf [file join $root build hw_tests aragatz_hw_tests.elf]
+    set banner "ARAGATZ HARDWARE TESTS V3 (press p for the live DDR test)"
 }
 set url tcp:127.0.0.1:13121
 

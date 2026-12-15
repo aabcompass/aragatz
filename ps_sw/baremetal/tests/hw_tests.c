@@ -373,9 +373,72 @@ static int start_capture(void)
     return wait_state(CAP_STATE_FILL, 10U, 10000U);
 }
 
-static int run_scenario(const struct scenario *s, int quiet)
+/* Only the PS owns this copy. The final comparison includes the timestamps. */
+enum read_test { AFTER_END, LIVE_EVENTS, LIVE_OVERLAP };
+static uint32_t snapshot[99U * (ARAGATZ_PREAMBLE_BYTES + 4U * ARAGATZ_FRAME_BYTES) / 4U];
+
+static int snapshot_events(uint32_t one, uint32_t fragments)
+{
+    uint32_t copied = 0U;
+    for (uint32_t t = 0; t < TIMEOUT_US; t += 5U) {
+        uint32_t done = cap_rd(CAP_RUN_FRAGMENTS);
+        if (cap_rd(CAP_ERRORS) || done < copied || done >= fragments)
+            return abort_case("invalid count or END before live read");
+        if (done == copied) {
+            usleep(5U);
+            continue;
+        }
+        /* RUN_FRAGMENTS counts complete events after successful BRESP.
+         * Both ends of the published range are aligned to 128 bytes. */
+        uint32_t off = copied * one;
+        uint32_t end = done * one;
+        Xil_DCacheInvalidateRange((INTPTR)(ARAGATZ_TEST_DDR_BASE + off), end - off);
+        for (; off < end; off += 4U)
+            snapshot[off / 4U] = ddr_rd(off);
+        if (cap_rd(CAP_RUN_FRAGMENTS) >= fragments)
+            return abort_case("live copy crossed END");
+        copied = done;
+        if (copied == fragments - 1U)
+            return 0;
+    }
+    return abort_case("timeout waiting for completed events");
+}
+
+/* Sampling between triggers alone would not demonstrate simultaneous access.
+ * Require committed frames of event 2 to advance across a read of event 1. */
+static int check_overlap(uint32_t one, uint32_t *first, uint32_t *last)
+{
+    const uint32_t start = one - 8192U;
+    for (uint32_t t = 0; t < TIMEOUT_US; t += 5U) {
+        uint32_t state = cap_rd(CAP_STATUS) & 15U;
+        if (cap_rd(CAP_ERRORS) || cap_rd(CAP_RUN_FRAGMENTS) != 1U)
+            break;
+        if (state != CAP_STATE_XFER) {
+            usleep(5U);
+            continue;
+        }
+        Xil_DCacheInvalidateRange((INTPTR)(ARAGATZ_TEST_DDR_BASE + start), one - start);
+        uint32_t before = cap_rd(CAP_FRAMES_COMMITTED);
+        for (uint32_t off = start; off < one; off += 4U) {
+            if (ddr_rd(off) != snapshot[off / 4U])
+                return abort_case("event 1 changed during event 2");
+        }
+        uint32_t after = cap_rd(CAP_FRAMES_COMMITTED);
+        if (before > 0U && after > before &&
+            (cap_rd(CAP_STATUS) & 15U) == CAP_STATE_XFER &&
+            cap_rd(CAP_RUN_FRAGMENTS) == 1U) {
+            *first = before;
+            *last = after;
+            return 0;
+        }
+    }
+    return abort_case("no overlap observed during second transfer");
+}
+
+static int run_checked(const struct scenario *s, int quiet, enum read_test test)
 {
     uint32_t frames, one, total, used;
+    uint32_t first = 0U, last = 0U;
     begin_checks();
     if (!quiet)
         xil_printf("\r\n[RUN] %s: prev=%d post=%d fragments=%d word=%d rate=%d/%d\r\n",
@@ -396,6 +459,12 @@ static int run_scenario(const struct scenario *s, int quiet)
         xil_printf("FAIL: scenario exceeds reserved buffer\r\n");
         return 1;
     }
+    if (test != AFTER_END &&
+        (s->fragments < 2U || total - one > sizeof snapshot ||
+         (test == LIVE_OVERLAP && (s->fragments != 2U || one < 8192U)))) {
+        xil_printf("FAIL: invalid live test layout\r\n");
+        return 1;
+    }
     if (aragatz_check_buffer() != 0 || aragatz_prepare_idle() != 0)
         return 1;
     used = total + ARAGATZ_GUARD_BYTES;
@@ -413,9 +482,16 @@ static int run_scenario(const struct scenario *s, int quiet)
     if (start_capture() != 0)
         return abort_case("Capture did not enter FILL");
     gen_wr(GEN_COMMAND, GEN_CMD_START);
+    if (test != AFTER_END && snapshot_events(one, s->fragments))
+        return 1;
+    if (test == LIVE_OVERLAP && check_overlap(one, &first, &last))
+        return 1;
     if (wait_state(CAP_STATE_END, 1000U, TIMEOUT_US) != 0)
         return abort_case("Capture timeout or ERROR before END");
     generator_stop();
+    if (test == LIVE_OVERLAP)
+        xil_printf("OVERLAP: event 2 committed frames %d -> %d during PS read\r\n",
+                   (unsigned)first, (unsigned)last);
     if (!quiet) dump_regs();
     verify_clean_capture(s->fragments);
     expect32("CAP run fragments", cap_rd(CAP_RUN_FRAGMENTS), s->fragments);
@@ -433,8 +509,34 @@ static int run_scenario(const struct scenario *s, int quiet)
     /* With END and a validated bounded layout, verify data even if a
      * statistics assertion failed, so one failure does not hide payload. */
     verify_ddr(s, frames, s->fragments, used);
+    if (test != AFTER_END) {
+        /* verify_ddr has invalidated and reread the entire capture after END. */
+        for (uint32_t off = 0; off < total - one; off += 4U)
+            expect32("live copy vs END", ddr_rd(off), snapshot[off / 4U]);
+        xil_printf("LIVE: events=%d bytes=%d compared before/after END\r\n",
+                   (unsigned)(s->fragments - 1U), (unsigned)(total - one));
+    }
     if (quiet && errors != 0U) dump_regs();
     return finish_checks(s->name, quiet);
+}
+
+static int run_scenario(const struct scenario *s, int quiet)
+{
+    return run_checked(s, quiet, AFTER_END);
+}
+
+int aragatz_test_live_ddr(void)
+{
+    struct scenario events = scenario_make("live events", 2U, 2U, 100U, 128U, 128U);
+    struct scenario overlap = scenario_make("live overlap", 2U, 254U, 2U, 128U, 4096U);
+    if (cap_rd(CAP_VERSION) != ARAGATZ_IP_VERSION || gen_rd(GEN_VERSION) != ARAGATZ_IP_VERSION ||
+        (gen_rd(GEN_STATUS) & 1U)) {
+        xil_printf("FAIL: check IP versions and stop generator before live DDR test\r\n");
+        return 1;
+    }
+    if (run_checked(&events, 0, LIVE_EVENTS))
+        return 1;
+    return run_checked(&overlap, 0, LIVE_OVERLAP);
 }
 
 int aragatz_test_registers(void)
