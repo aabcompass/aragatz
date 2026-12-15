@@ -42,7 +42,7 @@ class ScienceTest(unittest.TestCase):
         if self.archive: self.archive.close()
         self.archive=Archive(self.root)
 
-    def transfer(self,line,payload,mode="ok",limit=6500):
+    def transfer(self,line,payload,mode="ok",limit=6500,*,check_bank=None):
         with socket.socket() as listener:
             listener.bind(("127.0.0.1",0))
             listener.listen()
@@ -67,11 +67,25 @@ class ScienceTest(unittest.TestCase):
             t=threading.Thread(target=server)
             t.start()
             try:
-                return receive("127.0.0.1",listener.getsockname()[1],3,7,self.archive,limit,True)
+                return receive("127.0.0.1",listener.getsockname()[1],3,7,self.archive,limit,True,
+                               check_bank=check_bank)
             finally:
                 t.join(5)
                 self.assertFalse(t.is_alive())
                 if errors: raise errors[0]
+
+    def test_unexpected_test_bank_is_not_committed_or_acknowledged(self):
+        def check_trigger(header, stream):
+            self.assertEqual(header["events"], 1)
+            stream.seek(16)
+            frame, = struct.unpack("<I", stream.read(4))
+            if frame != 129:
+                raise ValueError(f"unexpected trigger frame {frame}")
+
+        with self.assertRaisesRegex(ValueError, "unexpected trigger frame 128"):
+            self.transfer(*bank(events=1), mode="reject", check_bank=check_trigger)
+        self.assertEqual(list(self.root.glob("*.dat")), [])
+        self.assertEqual(self.archive.db.execute("SELECT COUNT(*) FROM banks").fetchone()[0], 0)
 
     def test_event_above_old_payload_limit(self):
         line, data = bank(events=1, frames=5209)

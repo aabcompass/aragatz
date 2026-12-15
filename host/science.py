@@ -180,7 +180,7 @@ class Archive:
         return "saved"
 
 
-def receive(board,port,timeout,mask,archive,limit,counter):
+def receive(board,port,timeout,mask,archive,limit,counter,*,check_bank=None):
     with contextlib.ExitStack() as stack:
         with network_io():
             sock=stack.enter_context(socket.create_connection((board,port),timeout))
@@ -205,6 +205,8 @@ def receive(board,port,timeout,mask,archive,limit,counter):
             elapsed=time.monotonic()-start
             if crc!=h["crc"]: raise ValueError("received bank CRC mismatch")
             verify(spool,h,counter)
+            if check_bank is not None:
+                check_bank(h, spool)
             state=archive.commit(spool,h,limit,received)
         with network_io():
             sock.sendall(f"ACK {h['run']} {h['seq']} {crc}\n".encode())
