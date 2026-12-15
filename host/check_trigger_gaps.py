@@ -65,10 +65,12 @@ def report_gaps(label, histogram):
     return skipped
 
 
-def audit(args):
-    root = args.archive.resolve(strict=True)
+def audit_archive(archive, run, *, first, period, board=1, channel=1,
+                  expect_events=None, generated=None):
+    """Verify one run, print its diagnostics and return the measured counts."""
+    root = archive.resolve(strict=True)
     uri = (root / "aragatz.sqlite3").as_uri() + "?mode=ro"
-    key = (args.board, args.channel, args.run)
+    key = (board, channel, run)
     with closing(sqlite3.connect(uri, uri=True)) as db:
         rows = db.execute(
             "SELECT seq, metadata, parts FROM banks "
@@ -89,7 +91,7 @@ def audit(args):
         if (meta["board"], meta["channel"], meta["run"], meta["seq"]) != (*key, seq):
             raise ValueError(f"seq={seq} archive key mismatch")
         for index, frame in read_frames(root, meta, json.loads(parts)):
-            step, remainder = divmod(frame - args.first, args.period)
+            step, remainder = divmod(frame - first, period)
             if step < 0 or remainder:
                 raise ValueError(f"seq={seq} event={index} frame={frame} off schedule")
             if previous is None:
@@ -98,30 +100,37 @@ def audit(args):
             elif frame <= previous:
                 raise ValueError(f"seq={seq} event={index} repeated or reversed frame {frame}")
             else:
-                missing = (frame - previous) // args.period - 1
+                missing = (frame - previous) // period - 1
                 histogram = within if index else between
                 histogram[missing] += 1
             previous = frame
             events += 1
         total_bytes += meta["bytes"]
 
-    if args.expect_events is not None and events != args.expect_events:
-        raise ValueError(f"expected {args.expect_events} events, found {events}")
-    span = (previous - first_frame) // args.period + 1
-    if args.generated is not None and args.generated < before + span:
+    if expect_events is not None and events != expect_events:
+        raise ValueError(f"expected {expect_events} events, found {events}")
+    span = (previous - first_frame) // period + 1
+    if generated is not None and generated < before + span:
         raise ValueError("ALG_COUNT is inconsistent with the last saved frame")
 
-    print(f"z{args.board}/d{args.channel} run={args.run}")
+    print(f"z{board}/d{channel} run={run}")
     print(f"seq={first_seq}..{rows[-1][0]} banks={len(rows)} events={events} "
           f"bytes={total_bytes} CRC32=OK headers=OK")
-    print(f"first_frame={first_frame} last_frame={previous} period={args.period}")
+    print(f"first_frame={first_frame} last_frame={previous} period={period}")
     inside = report_gaps("within_banks", within)
     across = report_gaps("between_banks", between)
     print(f"saved_span scheduled={span} saved={events} missing={inside + across} "
           f"saved_pct={100 * events / span:.5f}")
     print(f"before_first_saved={before}")
-    if args.generated is not None:
-        print(f"after_last_saved={args.generated - before - span} generated={args.generated}")
+    if generated is not None:
+        print(f"after_last_saved={generated - before - span} generated={generated}")
+    return dict(first_seq=first_seq, last_seq=rows[-1][0], banks=len(rows),
+                events=events, bytes=total_bytes, before_first=before,
+                missing_within=inside, missing_between=across, scheduled=span)
+
+
+def audit(args):
+    return audit_archive(**vars(args))
 
 
 def main():

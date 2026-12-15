@@ -19,6 +19,20 @@ CHUNK = 65536
 MAX_BANK = 128 << 20
 
 
+@contextlib.contextmanager
+def data_port(board, port, *, benchmark=False):
+    """Keep local readers from consuming the benchmark's banks."""
+    host = socket.gethostbyname(board)
+    path = Path(tempfile.gettempdir()) / f"aragatz-{os.getuid()}-{host}-{port}.lock"
+    with path.open("a") as lock:
+        mode = fcntl.LOCK_EX if benchmark else fcntl.LOCK_SH
+        try:
+            fcntl.flock(lock, mode | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError(f"{host}:{port} in use by a local reader or benchmark") from None
+        yield
+
+
 def parse_header(line, mask):
     h = fields(line, "BANK")
     for key in ("v","board","channel","seq","bytes","events","frames","prev","triggers","crc","gtu_ns"):

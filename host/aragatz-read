@@ -5,7 +5,7 @@ import contextlib
 import sqlite3
 import sys
 import time
-from science import Archive, NetworkError, receive
+from science import Archive, NetworkError, data_port, receive
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
@@ -41,7 +41,7 @@ def main():
     next_wait = 0
     if progress:
         progress(f"Opening archive {a.out}")
-    with contextlib.closing(Archive(a.out)) as archive:
+    with data_port(a.board, a.port), contextlib.closing(Archive(a.out)) as archive:
         while a.banks is None or count<a.banks:
             if progress and not next_wait:
                 progress(f"Requesting bank from {a.board}:{a.port} (channels={a.channels})")
