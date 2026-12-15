@@ -12,6 +12,12 @@ APP = Path(__file__).resolve().parent
 @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc"), "requires Linux and cc")
 class ModelTest(unittest.TestCase):
     def test_controller(self):
+        self.run_controller(1)
+
+    def test_three_channels(self):
+        self.run_controller(3)
+
+    def run_controller(self, channels):
         with tempfile.TemporaryDirectory() as tmp:
             include = Path(tmp)
             (include / "lwip").mkdir()
@@ -23,9 +29,11 @@ class ModelTest(unittest.TestCase):
             exe = include / "model"
             subprocess.run([
                 "cc", "-Wall", "-Wextra", "-Werror", "-O2", "-no-pie", "-DARAGATZ_HOST_TEST",
+                *(["-DARAGATZ_TEST_THREE"] if channels == 3 else []),
                 "-I", str(include), "-I", str(APP), "-I", str(APP/"tests"),
                 "-I", str(APP.parent/"baremetal/include"), str(APP/"tests/model.c"),
                 *(str(APP/name) for name in ("banks.c", "commands.c", "diag.c", "network.c", "debug.c")),
-                "-Wl,--defsym,__aragatz_capture_base=0x10000000,--defsym,__aragatz_capture_limit=0x20000000",
+                "-Wl,--defsym,__aragatz_capture_base=0x10000000,"
+                f"--defsym,__aragatz_capture_limit={((1 + channels) << 28):#x}",
                 "-o", str(exe)], check=True)
             subprocess.run([str(exe)], check=True, timeout=10)

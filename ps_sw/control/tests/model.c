@@ -1,4 +1,4 @@
-/* Linux model of one Capture for the HP0/address and bank ownership regressions. */
+/* Linux register model for the HP0, independent queues and ownership regressions. */
 #include <assert.h>
 #include <sys/mman.h>
 #include <stdio.h>
@@ -10,9 +10,10 @@
 extern int start_application(void);
 extern int transfer_data(void);
 
-static uint32_t capr[64],genr[64];
+static const uint32_t capture_bases[] = {AR_CAPTURE_BASES};
+static uint32_t registers[3][64],genr[64];
 static int alias, queued, closed, throttle, flushes, invalidates;
-static unsigned char tx[40000];
+static unsigned char tx[330000];
 static struct tcp_pcb ports[2];
 static struct udp_pcb logger;
 static struct pbuf packet;
@@ -50,36 +51,46 @@ void XTime_GetTime(XTime *t){static XTime time;*t=++time;}
 void Xil_DCacheFlushRange(INTPTR addr,uint32_t n){assert(addr>=FIRST_POOL&&n%128==0);flushes++;}
 void Xil_DCacheInvalidateRange(INTPTR addr,uint32_t n){assert(addr>=FIRST_POOL&&n%128==0);invalidates++;}
 uint32_t Xil_In32(UINTPTR a) {
-    if(a>=CAP_BASE && a<CAP_BASE+256) return capr[(a-CAP_BASE)/4];
+    for (unsigned i=0; i<channel_count; i++)
+        if (a>=capture_bases[i] && a<capture_bases[i]+256)
+            return registers[i][(a-capture_bases[i])/4];
     if(a>=GEN_BASE && a<GEN_BASE+256) return genr[(a-GEN_BASE)/4];
-    assert(a>=FIRST_POOL && a<FIRST_POOL+POOL_SIZE);
+    assert(a>=FIRST_POOL && a<FIRST_POOL+channel_count*POOL_SIZE);
     return *(uint32_t*)a;
 }
-#define CREG(x) capr[(x)/4]
+#define CREG(x) registers[0][(x)/4]
 #define GREG(x) genr[(x)/4]
-static void event(unsigned index) {
-    unsigned size=128+768*CREG(CAP_N_FRAMES),addr=CREG(CAP_MEM_ADDR)+index*size;
-    uint64_t *p=(uint64_t*)(UINTPTR)(alias ? addr&~BANK_SIZE : addr);
-    p[0]=((uint64_t)index<<32)|CREG(CAP_HEADER_ID);
-    p[1]=++CREG(CAP_LAST_TIMESTAMP_LO);
+static void capture_event(unsigned channel, unsigned index) {
+    uint32_t *r = registers[channel];
+    unsigned size=128+768*r[CAP_N_FRAMES/4],addr=r[CAP_MEM_ADDR/4]+index*size;
+    assert(addr >= channels[channel].pool && addr+size<=channels[channel].pool+POOL_SIZE);
+    assert((index+1)*size <= r[CAP_BUFFER_BYTES/4]);
+    uint64_t *p=(uint64_t*)(UINTPTR)(alias ? addr&~(POOL_SIZE/2U) : addr);
+    p[0]=((uint64_t)index<<32)|r[CAP_HEADER_ID/4];
+    p[1]=++r[CAP_LAST_TIMESTAMP_LO/4];
     p[2]=(uint64_t)ARAGATZ_TRIGGER_MAGIC<<32 | GREG(GEN_TRIG_FIRST);
-    for(unsigned i=0;i<4;i++) p[i+3]=(uint64_t)CREG(CAP_AUX0+8*i+4)<<32|CREG(CAP_AUX0+8*i);
+    for(unsigned i=0;i<4;i++) p[i+3]=(uint64_t)r[CAP_AUX0/4+2*i+1]<<32|r[CAP_AUX0/4+2*i];
     for(unsigned i=7;i<16;i++) p[i]=0x1234567812345678ULL;
     for(unsigned i=16;i<size/8;i++) p[i]=(uint64_t)GREG(GEN_CONSTANT_HI)<<32|GREG(GEN_CONSTANT_LO);
-    CREG(CAP_LAST_STATUS)=1; CREG(CAP_LAST_ADDR)=addr; CREG(CAP_LAST_FRAMES)=CREG(CAP_N_FRAMES);
-    CREG(CAP_LAST_BYTES)=size; CREG(CAP_RUN_FRAGMENTS)=index+1; CREG(CAP_TRIG_ACCEPTED)++;
-    if(CREG(CAP_RUN_FRAGMENTS)==CREG(CAP_N_FRAGMENTS)) CREG(CAP_STATUS)=CAP_STATE_END;
+    r[CAP_LAST_STATUS/4]=1; r[CAP_LAST_ADDR/4]=addr; r[CAP_LAST_FRAMES/4]=r[CAP_N_FRAMES/4];
+    r[CAP_LAST_BYTES/4]=size; r[CAP_RUN_FRAGMENTS/4]=index+1; r[CAP_TRIG_ACCEPTED/4]++;
+    if(r[CAP_RUN_FRAGMENTS/4]==r[CAP_N_FRAGMENTS/4]) r[CAP_STATUS/4]=CAP_STATE_END;
 }
+static void event(unsigned index) { capture_event(0, index); }
 void Xil_Out32(UINTPTR a,uint32_t value) {
     if (a>=GEN_BASE && a<GEN_BASE+256) {
         if(a!=GEN_BASE) genr[(a-GEN_BASE)/4]=value;
         else if(value==GEN_CMD_START) { GREG(GEN_STATUS)=1; if(diag_busy()) event(0); }
         else if(value==GEN_CMD_STOP) GREG(GEN_STATUS)=0;
     } else {
-        assert(a>=CAP_BASE && a<CAP_BASE+256);
-        if(a!=CAP_BASE) capr[(a-CAP_BASE)/4]=value;
-        else if(value==CAP_CMD_START){ CREG(CAP_STATUS)=CAP_STATE_FILL; CREG(CAP_RUN_FRAGMENTS)=0;}
-        else if(value==CAP_CMD_STOP) CREG(CAP_STATUS)=CAP_STATE_IDLE;
+        unsigned i=0;
+        while (i<channel_count && !(a>=capture_bases[i] && a<capture_bases[i]+256)) i++;
+        assert(i<channel_count);
+        uint32_t *r=registers[i];
+        if (a!=capture_bases[i]) r[(a-capture_bases[i])/4]=value;
+        else if(value==CAP_CMD_START){ r[CAP_STATUS/4]=CAP_STATE_FILL; r[CAP_RUN_FRAGMENTS/4]=0;}
+        else if(value==CAP_CMD_STOP && r[CAP_STATUS/4]!=CAP_STATE_AFTER) r[CAP_STATUS/4]=CAP_STATE_IDLE;
+        else if(value==CAP_CMD_CLEAR_ERROR) r[CAP_ERRORS/4]=0;
     }
 }
 void tcp_abort(struct tcp_pcb *p){if(p->err) p->err(p->arg,ERR_ABRT); closed=1;}
@@ -130,7 +141,15 @@ static void check_udp(void) {
 }
 static void open_data(struct tcp_pcb *peer){memset(peer,0,sizeof *peer);queued=closed=0;assert(ports[1].accept(ports[1].arg,peer,0)==0);}
 static void feed(struct tcp_pcb*p,const char*s){struct pbuf buf={strlen(s),(const unsigned char*)s};assert(p->recv(p->arg,p,&buf,0)==0);}
-static void wait_write(void){for(int i=0;i<32 && (channels[0].active<0 || channels[0].banks[channels[0].active].state!=WRITING);i++)transfer_data();assert(channels[0].active>=0 && channels[0].banks[channels[0].active].state==WRITING);}
+static void wait_write(void)
+{
+    struct channel *c = &channels[0];
+    for (int i=0; i<64; i++) {
+        transfer_data();
+        if (c->active >= 0 && c->banks[c->active].state == WRITING) return;
+    }
+    assert(0 && "Capture did not reach WRITING");
+}
 static void check_event_size_limits(void)
 {
     cmd("capture 1 configure N_FRAMES 5209 N_FRAGMENTS 1", "OK");
@@ -140,6 +159,7 @@ static void check_event_size_limits(void)
     cmd("capture 1 configure N_FRAGMENTS 1", "OK");
     cmd("reg write d1 N_FRAMES 131072", "OK");
     assert(CREG(CAP_N_FRAMES)==131072 && stride(channels[0].cfg)==100663424);
+    assert(channels[0].capacity == 2);
     cmd("capture 1 configure N_FRAMES 131073", "ERR RANGE");
     cmd("capture 1 configure N_FRAGMENTS 2", "ERR RANGE");
     /* With a 32-bit product this bank size would wrap to zero. */
@@ -148,10 +168,158 @@ static void check_event_size_limits(void)
     assert(CREG(CAP_N_FRAMES)==131072 && CREG(CAP_N_FRAGMENTS)==1);
     assert(channels[0].cfg.frames==131072 && channels[0].cfg.events==1);
 }
+static void consume(unsigned number, unsigned expected_events)
+{
+    struct channel *c = &channels[number-1];
+    struct bank *b = &c->banks[c->head];
+    assert(c->used && b->state==READY && b->events==expected_events);
+    struct tcp_pcb peer;
+    open_data(&peer);
+    feed(&peer,"NEXT ALL\n");
+    assert(b->state==SENDING);
+    for (unsigned i=0; i<40; ++i) {
+        int before=queued;
+        transfer_data();
+        if (queued==before) break;
+        peer.sent(peer.arg,&peer,queued-before);
+    }
+    unsigned char *body=memchr(tx,'\n',queued);
+    assert(body && tx+queued-(body+1)==b->bytes);
+    assert(!memcmp(body+1,(void *)(UINTPTR)b->base,b->bytes));
+    char ack[96];
+    snprintf(ack,sizeof ack,"ACK %s %llu %u\n",b->run,b->seq,b->crc);
+    feed(&peer,ack);
+    transfer_data();
+    assert(closed && b->state==FREE && !memcmp(tx+queued-3,"OK\n",3));
+}
+
+static void check_ring(void)
+{
+    struct channel *c = &channels[0];
+    /* A short STOP bank still belongs to the previous run. */
+    assert(c->used==1 && c->head==1);
+    cmd("capture 1 configure N_FRAGMENTS 100", "OK");
+    cmd("capture 1 start 11111111111111111111111111111111", "ERR DRAIN_REQUIRED");
+    assert(c->slot_bytes==6400);
+    consume(1,1);
+    cmd("ddr status 1","OK d1_total=838 d1_used=0 d1_free=838 d1_bank_bytes=320000");
+
+    /* Start at the last slot to exercise the real pool boundary. */
+    c->head=c->capacity-1;
+    cmd("capture 1 start 11111111111111111111111111111111","OK");
+    wait_write();
+    assert(CREG(CAP_MEM_ADDR)==FIRST_POOL+837*320000U);
+    for (unsigned i=0; i<99; ++i) event(i);
+    struct tcp_pcb peer;
+    open_data(&peer);
+    feed(&peer,"NEXT 1\n");
+    transfer_data();
+    assert(queued==6 && !memcmp(tx,"EMPTY\n",6));
+    event(99);
+    transfer_data();
+    assert(c->banks[837].state==HASHING && c->checked==0);
+    wait_write();
+    assert(c->banks[837].state==READY && c->active==0 && CREG(CAP_MEM_ADDR)==FIRST_POOL);
+    for (unsigned i=0; i<12; ++i) event(i);
+    CREG(CAP_TRIG_ACCEPTED)++;
+    CREG(CAP_LAST_STATUS)=2;
+    CREG(CAP_LAST_ADDR)=FIRST_POOL+12*3200U;
+    CREG(CAP_LAST_FRAMES)=1;
+    CREG(CAP_LAST_BYTES)=896;
+    CREG(CAP_STATUS)=CAP_STATE_AFTER;
+    cmd("capture 1 stop","OK");
+    transfer_data();
+    assert(c->stopping);
+    CREG(CAP_STATUS)=CAP_STATE_FILL;
+    for (int i=0; i<8; i++) transfer_data();
+    assert(!c->stopping && !c->enabled && c->active<0 && c->partial_frames==1);
+    assert(c->used==2 && c->checked==2 && c->banks[0].bytes==38400);
+    char request[]="ddr banks 1 1 1", response[RESPONSE_SIZE];
+    command(request,response);
+    assert(strstr(response," d1_0=0x10000000,320000,ready,") && !strstr(response," d1_837="));
+    cmd("ddr banks 1 0 21","ERR RANGE");
+    consume(1,100);
+    consume(1,12);
+    assert(!c->used && !c->checked && c->head==1);
+
+    /* Keep a three-slot fixture small enough for routine host regressions. */
+    cmd("capture 1 configure N_FRAMES 2 N_FRAGMENTS 1","OK");
+    assert(c->capacity==POOL_SIZE/1664U && c->capacity>65535U);
+    c->capacity=3;
+    cmd("capture 1 start 22222222222222222222222222222222","OK");
+    for (unsigned j=0; j<3; j++) {
+        wait_write();
+        assert(c->active==(int)j);
+        event(0);
+        transfer_data();
+    }
+    for (int i=0; i<12; i++) transfer_data();
+    assert(c->waiting_free && c->bank_stalls==1 && c->used==3 && c->active<0);
+    unsigned long long seq=c->sequence;
+    consume(1,1);
+    wait_write();
+    assert(!c->waiting_free && c->active==0 && c->head==1 && c->sequence==seq+1);
+    cmd("capture 1 stop","OK");
+    transfer_data();
+    transfer_data();
+    assert(c->used==2 && c->banks[0].state==FREE);
+    consume(1,1);
+    cmd("diag hp0 1","ERR BUSY");  /* only slot 2 remains */
+    cmd("capture 1 start 33333333333333333333333333333333","OK");
+    wait_write();
+    CREG(CAP_ERRORS)=1;
+    CREG(CAP_STATUS)=CAP_STATE_IDLE;
+    transfer_data();
+    assert(tail_bank(c)->state==QUARANTINE);
+    cmd("capture 1 clear-errors","OK");
+    assert(c->used==1 && c->banks[2].state==READY);
+    consume(1,1);
+    assert(!c->used && !c->checked);
+}
+
+static void check_three_channels(void)
+{
+    cmd("capture 1 configure N_FRAGMENTS 1","OK");
+    cmd("capture 2 configure N_FRAGMENTS 2","OK");
+    cmd("capture 3 configure N_FRAGMENTS 3","OK");
+    cmd("capture 1 start 11111111111111111111111111111111","OK");
+    cmd("capture 2 start 22222222222222222222222222222222","OK");
+    cmd("capture 3 start 33333333333333333333333333333333","OK");
+    for (unsigned i=0; i<5; ++i) transfer_data();
+    for (unsigned i=0; i<3; ++i) {
+        assert(channels[i].active==0);
+        assert(registers[i][CAP_MEM_ADDR/4]==FIRST_POOL+i*POOL_SIZE);
+        capture_event(i,0);
+    }
+    cmd("capture 2 stop","OK");
+    capture_event(2,1);
+    capture_event(2,2);
+    for (unsigned i=0; i<8; ++i) transfer_data();
+    assert(channels[0].enabled && !channels[1].enabled && channels[2].enabled);
+    assert(channels[0].active==1 && channels[1].active<0 && channels[2].active==1);
+    capture_event(0,0);
+    transfer_data();
+    cmd("capture 1 stop","OK");
+    cmd("capture 3 stop","OK");
+    for (unsigned i=0; i<5; ++i) transfer_data();
+    consume(1,1);
+    consume(2,1);
+    consume(3,3);
+    consume(1,1);
+    for (unsigned i=0; i<3; ++i) assert(!channels[i].used && channels[i].active<0);
+    puts("PASS: three Capture queues, independent STOP and round-robin ACK");
+}
+
 int main(void){
-    void *start=mmap((void*)(UINTPTR)FIRST_POOL,POOL_SIZE,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED_NOREPLACE,-1,0);
-    assert(start==(void*)(UINTPTR)FIRST_POOL); CREG(CAP_VERSION)=GREG(GEN_VERSION)=ARAGATZ_IP_VERSION;
+    void *start=mmap((void*)(UINTPTR)FIRST_POOL,channel_count*POOL_SIZE,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED_NOREPLACE,-1,0);
+    assert(start==(void*)(UINTPTR)FIRST_POOL);
+    GREG(GEN_VERSION)=ARAGATZ_IP_VERSION;
+    for (unsigned i=0; i<channel_count; i++) registers[i][CAP_VERSION/4]=ARAGATZ_IP_VERSION;
     assert(!start_application());
+    if (channel_count==3) {
+        check_three_channels();
+        return 0;
+    }
     check_udp();
     cmd("info","OK board=1"); cmd("capture 2 start x","ERR NO_DEVICE");
     cmd("diag hp0 1","OK");cmd("gen start","ERR BUSY"); for(int i=0;i<200;i++)transfer_data(); cmd("diag status","OK state=pass");
@@ -177,5 +345,6 @@ int main(void){
     feed(&p,ack);transfer_data();assert(channels[0].banks[0].state==SENDING);
     p.sent(p.arg,&p,total);transfer_data();assert(channels[0].banks[0].state==FREE && closed);
     assert(queued==total+3 && !memcmp(tx+total,"OK\n",3));assert(invalidates && flushes);
+    check_ring();
     puts("PASS: HP0 model 19 probes; bit-27 alias rejected; STOP, independent banks, replay, TCP and durable reader ACK");
 }

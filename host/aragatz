@@ -36,7 +36,7 @@ def command(parent, name, summary, details=None):
 def capture_commands(groups):
     group = command(groups, "capture", "Configure and operate one Capture channel.", """\
 Use 'aragatz devices' to find installed channels. Each has its own trigger
-sources, run ID and pair of DDR banks. Use aragatz-read to save events.
+sources, run ID and DDR queue. Use aragatz-read to save events.
 
 Typical sequence
   ./host/aragatz capture configure -h
@@ -61,6 +61,8 @@ events = target events per bank. The triggers bit mask uses 1 for algorithmic,
 Omitted settings keep their current values. Check them with 'capture config'.
 At PS startup the settings are 4 frames, 0 previous frames, 100 events per
 bank and algorithmic triggers. A bank must fit in 128 MiB (134217728 bytes).
+Control v3 divides each 256 MiB pool into banks of K x (128 + 768 x F)
+bytes. A new bank size takes effect once the previous queue has drained.
 
 Example
   ./host/aragatz capture configure --channel 1 --frames 4 --prev 2 \\
@@ -68,7 +70,8 @@ Example
 
 For a trigger in frame 128 this saves frames 126, 127, 128 and 129.
 With --prev 0 it saves frames 128 through 131, including all of frame 128.
-Each event is 128 + 4 x 768 = 3200 bytes. A full bank holds 320000 bytes.""")
+Each event is 128 + 4 x 768 = 3200 bytes. A full bank holds 320000 bytes.
+Control v3 fits 838 of these banks per channel.""")
     configure.add_argument("--frames", type=integer, metavar="F",
                            help=f"Total frames per event (2..{CAP_MAX_FRAMES}), including the trigger "
                                 "frame. Each frame contains 96 64-bit words (768 bytes).")
@@ -84,7 +87,8 @@ Each event is 128 + 4 x 768 = 3200 bytes. A full bank holds 320000 bytes.""")
                                 "alg = algorithmic AXI stream, ext = external pulse, "
                                 "int = internal trigger. Use alg,ext to accept either input.")
     capture("start", "Arm the channel and wait for hardware acceptance.", """\
-Requires a free bank. Returns a new run ID. Acquisition continues after
+Requires a free bank. On DRAIN_REQUIRED, read the previous queue first.
+Returns a new run ID. Acquisition continues after
 the CLI exits. For a generator test, arm Capture before 'aragatz gen start'.""")
     capture("stop", "Request a stop and retain all complete events.", """\
 Keep the frame source running until 'capture status' reports stop_pending=0
@@ -96,8 +100,8 @@ state          0 idle, 1 fill, 2 wait for trigger, 3 transfer, 4 cleanup,
 enabled        1 while the PS should keep acquiring banks
 accepted       1 once hardware has accepted START for this run
 run            Unique ID assigned to the Capture run
-active         0 bank A, 1 bank B, -1 no active bank
-waiting_free   1 while both banks are occupied. Inspect 'aragatz ddr toc'.
+active         Zero-based physical bank index, -1 if none
+waiting_free   1 while the queue is full. Inspect 'aragatz ddr toc'.
 stop_pending   1 while the stop request is being processed
 complete       Full events in the last finished bank
 partial        1 if the last bank ended with an incomplete event
@@ -222,29 +226,46 @@ def ddr_commands(groups):
     group = command(groups, "ddr", "Inspect DDR windows, bank ownership and saved data.")
     ops = subcommands(group)
     command(ops, "map", "Show allocated DDR ranges and the mapped HP windows.")
-    banks = command(ops, "banks", "Read the two bank descriptors for each selected channel.", """\
+    status = command(ops, "status", "Show per-channel ring occupancy and indices (control v3).", """\
+total, used, free   Bank counts, including reservations in used
+ready, sending      Available banks and banks awaiting confirmation
+crc, faulted        Banks awaiting CRC completion or error recovery
+head, active, next  Oldest, current and next physical slot (-1 if unavailable)
+bank_bytes          Reserved size of a slot in this ring
+config_bytes        Requested size for the next run after draining the ring""")
+    banks = command(ops, "banks", "Read bank descriptors for the selected channels.", """\
 Fields in order: base address, capacity in bytes, state, run ID, sequence
 number, complete event count and byte count. During preparation and writing,
 the byte count is the planned size. Use 'ddr toc' for a table.""")
     toc = command(ops, "toc", "List resident banks and optionally compare the PC index.", """\
 This command reads metadata without downloading or releasing banks.
+Control v3 shows occupied banks in FIFO order, oldest first (up to 20 for
+one channel or 6 per channel for all). d1_0 means slot 0 of channel 1.
+Each page is a new snapshot. ACKs can move the head between requests.
 INDEXED shows whether the selected archive contains that exact board,
 channel, run ID and sequence number. A dash means no lookup was performed.
 
 Examples
   ./host/aragatz ddr toc --channel 1
+  ./host/aragatz ddr toc --channel 1 --offset 20 --limit 10
   ./host/aragatz ddr toc --channel 1 --archive science --limit 20
   ./host/aragatz ddr toc --archive science --offline""")
-    for cmd in (banks, toc):
+    for cmd in (banks, toc, status):
         cmd.add_argument("--channel", type=int, choices=(1, 2, 3),
                          help="Filter by Capture number, starting at 1 (default: all channels).")
+    for cmd in (banks, toc):
+        cmd.add_argument("--offset", type=int, metavar="N",
+                         help="Skip N occupied banks from the head (control v3, requires --channel).")
+    banks.add_argument("--limit", type=int, metavar="N",
+                       help="Limit live page to N banks (1..20, v3, requires --channel).")
+    toc.add_argument("--limit", type=int, metavar="N",
+                     help="With --archive, show the last N indexed banks (default: 10). "
+                          "Otherwise limit the live page (1..20, control v3, requires --channel).")
     toc.add_argument("--archive", metavar="DIR",
                      help="Read aragatz.sqlite3 in the aragatz-read output directory. "
                           "Show saved banks, file names, byte offsets and lengths.")
     toc.add_argument("--offline", action="store_true",
                      help="Read only the PC index without connecting to the board. Requires --archive.")
-    toc.add_argument("--limit", type=int, metavar="N",
-                     help="Show the last N indexed banks (N >= 1, default: 10). Requires --archive.")
 
 
 def debug_commands(groups):
@@ -317,7 +338,7 @@ GTUs since the start of that second. gtu_ns gives the GTU duration in ns.""")
     diag = command(groups, "diag", "Run and inspect hardware diagnostics.")
     tests = subcommands(diag)
     hp0 = command(tests, "hp0", "Test DDR bank boundaries and address aliasing through HP0.", """\
-This test writes 19 patterns through Capture into the two banks of d1.
+This test writes 19 patterns through Capture into the two halves of d1's pool.
 Stop the generator and all Capture channels and drain all banks first.
 The CLI polls until completion. After a timeout, check 'aragatz diag status'.""")
     hp0.add_argument("--channel", type=int, required=True, choices=(1, 2, 3),
@@ -339,15 +360,27 @@ def execute(args):
         tail = [socket.gethostbyname(args.host),args.udp_port] if args.action=="set" else []
         return call(group,op,args.action,*tail)
     if group == "ddr":
-        if op == "toc":
-            if (args.offline or args.limit is not None) and not args.archive:
-                raise ValueError("--offline and --limit require --archive DIR")
-            if args.limit is not None and args.limit < 1:
-                raise ValueError("--limit must be positive")
-            # Use the original control command, including with existing v2 firmware.
-            live = None if args.offline else call("ddr", "banks", *([args.channel] if args.channel else []))
-            return bank_toc(live, args.archive, args.channel, args.limit or 10)
-        return call(group,op,*([args.channel] if getattr(args,"channel",None) else []))
+        if op == "map":
+            return call("ddr", "map")
+        tail = [args.channel] if args.channel else []
+        if op == "status":
+            return call("ddr", "status", *tail)
+        if args.limit is not None and args.limit < 1:
+            raise ValueError("--limit must be positive")
+        archive = args.archive if op == "toc" else None
+        if op == "toc" and args.offline:
+            if not archive or args.offset is not None:
+                raise ValueError("--offline requires --archive DIR and excludes --offset")
+            return bank_toc(None, archive, args.channel, args.limit or 10)
+        size = None if archive else args.limit
+        if args.offset is not None or size is not None:
+            if not args.channel or not 0 <= (args.offset or 0) <= 0xffffffff or (size or 20) > 20:
+                raise ValueError("live paging requires --channel, offset 0..4294967295 and limit 1..20")
+            tail.extend([args.offset or 0, size or 20])
+        live = call("ddr", "banks", *tail)
+        if op == "banks":
+            return live
+        return bank_toc(live, archive, args.channel, args.limit or 10)
     if group in ("time","diag") and op=="status": return call(group,op)
     base = [group,args.channel,op] if group=="capture" else [group,op]
     if op == "configure":

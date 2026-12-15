@@ -9,7 +9,7 @@ import sys
 import time
 import uuid
 
-from bank_toc import decode_bank
+from bank_toc import decode_page
 from board_protocol import CAP_MAX_FRAMES, request
 from science import Archive, NetworkError, receive
 
@@ -32,8 +32,10 @@ def wait_for(label, probe, timeout=30):
 
 
 def banks(call):
-    raw = call("ddr", "banks", 1)
-    return [decode_bank(name, raw[name]) for name in ("d1A", "d1B")]
+    rings, rows = decode_page(call("ddr", "banks", 1))
+    if "d1" not in rings and {row["bank"] for row in rows} != {"d1A", "d1B"}:
+        raise ValueError("Missing d1 bank information")
+    return rows
 
 
 def configure(call, settings, *device):
@@ -207,7 +209,7 @@ def main():
     if len(files) != 1 or files[0].stat().st_size != SIZE:
         raise ValueError(f"Expected one {SIZE}-byte .dat file in {path}")
     if any(b["state"] != "free" for b in banks(call)):
-        raise ValueError("Expected both d1 banks to be free after ACK")
+        raise ValueError("Expected the d1 queue to be empty after ACK")
     first = TRIGGER - args.prev
     print(f"PASS frames={first}..{first+CAP_MAX_FRAMES-1} trigger_frame={TRIGGER} "
           f"words={CAP_MAX_FRAMES*96} CRC32={header['crc']:08x} ACK=OK banks=free")

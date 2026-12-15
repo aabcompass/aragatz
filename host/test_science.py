@@ -219,6 +219,28 @@ class ScienceTest(unittest.TestCase):
             bank_toc(None, missing, 1, 10)
         self.assertFalse(missing.exists())
 
+    def test_ring_page_across_wrap_and_matching_archive(self):
+        self.transfer(*bank(seq=839, events=1))
+        page = dict(d1_total="838", d1_used="6", d1_free="832", d1_active="2",
+                    d1_ready="4", d1_sending="1", d1_crc="0", d1_faulted="0",
+                    d1_offset="2", d1_bank_bytes="320000", d1_config_bytes="320000")
+        page["d1_837"] = f"0x1ff6ea00,320000,ready,{'a'*32},838,100,320000"
+        page["d1_0"] = f"0x10000000,320000,ready,{'a'*32},839,1,3200"
+        result = bank_toc(page, self.root, 1, 10)
+        self.assertEqual(result["rings"]["d1"]["free"], 832)
+        self.assertEqual([b["bank"] for b in result["ddr"]], ["d1_837", "d1_0"])
+        self.assertEqual([b["indexed"] for b in result["ddr"]], [False, True])
+        self.assertIn("--channel 1 --offset 4", format_toc(result))
+        page.pop("d1_0")
+        page.pop("d1_837")
+        with self.assertRaisesRegex(ValueError, "incomplete DDR page"):
+            bank_toc(page, None, 1, 10)
+        page.update(d1_used="0", d1_free="838", d1_active="-1", d1_ready="0",
+                    d1_sending="0", d1_offset="0")
+        empty = bank_toc(page, None, 1, 10)
+        self.assertEqual(empty["ddr"], [])
+        self.assertIn("used=0/838 free=838", format_toc(empty))
+
     def test_clock_modes(self):
         line,data=bank(clock="ticks",events=1)
         h=parse_header(line,1)

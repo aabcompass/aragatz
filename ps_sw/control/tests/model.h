@@ -39,10 +39,17 @@ struct pbuf *pbuf_alloc(int,u16_t,int);
 err_t pbuf_take(struct pbuf *,const void *,u16_t);
 err_t udp_sendto(struct udp_pcb *,struct pbuf *,const ip_addr_t *,u16_t);
 
+#ifdef ARAGATZ_TEST_THREE
+#define AR_CAPTURE_BASES XPAR_CAMERA_CAPTURE_BD_0_BASEADDR, 0x40020000U, 0x40030000U
+#define AR_CAPTURE_HP_LOW 0U, 0U, 0U
+#define AR_CAPTURE_HP_HIGH 0x1fffffffU, 0x3fffffffU, 0x3fffffffU
+#define AR_CAPTURE_HP_PORT 0, 1, 2
+#else
 #define AR_CAPTURE_BASES XPAR_CAMERA_CAPTURE_BD_0_BASEADDR
 #define AR_CAPTURE_HP_LOW 0U
 #define AR_CAPTURE_HP_HIGH 0x1fffffffU
 #define AR_CAPTURE_HP_PORT 0
+#endif
 #define AR_CLOCK "ticks"
 #define AR_GTU_NS 0U
 #define XPAR_CAMERA_CAPTURE_BD_0_BASEADDR 0x40000000

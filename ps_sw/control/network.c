@@ -11,6 +11,7 @@
 enum phase { REQUEST, LINE, BODY, VERDICT };
 struct session {
     struct tcp_pcb *pcb;
+    struct channel *source;
     struct bank *bank;
     enum phase phase;
     char input[512], header[RESPONSE_SIZE+2];
@@ -30,6 +31,7 @@ static void lost(void *arg,err_t e)
     if(s->bank) {
         s->bank->state=READY;
         s->bank=NULL;
+        s->source=NULL;
     }
     s->pcb=NULL;
 }
@@ -46,24 +48,19 @@ static void reply(struct session *s,const char *msg,enum phase phase)
     s->header[s->header_size++]='\n';
     s->queued=0; s->acked=0; s->phase=phase;
 }
-static struct bank *oldest(struct channel *c)
-{
-    struct bank *first=NULL;
-    for(unsigned j=0;j<2;j++) {
-        struct bank *b=&c->banks[j];
-        if(b->state!=READY && b->state!=HASHING) continue;
-        if(!first || b->seq<first->seq) first=b;
-    }
-    return first && first->state==READY ? first : NULL;
-}
 static void next(struct session *s,uint32_t mask)
 {
     for(unsigned i=0;i<channel_count;i++) {
         unsigned k=(turn+i)%channel_count;
         if(!(mask&(1U<<k))) continue;
-        struct bank *b=oldest(&channels[k]);
-        if(!b) continue;
-        turn=(k+1)%channel_count; s->bank=b; b->state=SENDING;
+        struct channel *c = &channels[k];
+        if (!c->checked) continue;
+        struct bank *b = &c->banks[c->head];
+        if (b->state != READY) continue;
+        turn = (k + 1) % channel_count;
+        s->source = c;
+        s->bank = b;
+        b->state = SENDING;
         snprintf(s->header,sizeof s->header,
                  "BANK v=2 board=1 channel=%u run=%s seq=%llu bytes=%u events=%u frames=%u prev=%u triggers=%u crc=%u clock=%s gtu_ns=%u",
                  k+1,b->run,b->seq,b->bytes,b->events,b->cfg.frames,b->cfg.prev,b->cfg.triggers,b->crc,AR_CLOCK,AR_GTU_NS);
@@ -145,7 +142,9 @@ static void pump(struct session *s)
     if(s->phase==REQUEST) return;
     if(s->phase==VERDICT && s->verified && s->acked==s->queued) {
         log_printf("run %s bank_lo=%u bytes=%u verified\r\n",s->bank->run,(unsigned)s->bank->seq,(unsigned)s->bank->bytes);
-        release_bank(s->bank); s->bank=NULL;
+        acknowledge_bank(s->source);
+        s->source=NULL;
+        s->bank=NULL;
         reply(s,"OK",LINE);
     }
     uint32_t total=s->header_size+(s->bank?s->bank->bytes:0);
@@ -177,7 +176,7 @@ static void pump(struct session *s)
         s->pcb=NULL;
     }
 }
-void print_app_header(void) { xil_printf("Aragatz control and science data v2\r\n"); }
+void print_app_header(void) { xil_printf("Aragatz control v3.0, science data v2\r\n"); }
 int start_application(void)
 {
     if(!layout_init()) { xil_printf("Capture map/IP mismatch\r\n"); return -1; }

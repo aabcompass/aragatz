@@ -16,7 +16,7 @@ static char result[180]="never";
 static struct channel *target;
 static uint32_t address(unsigned p)
 {
-    static const uint32_t edges[]={0,BANK_SIZE-SIZE,BANK_SIZE,POOL_SIZE-SIZE};
+    static const uint32_t edges[]={0,POOL_SIZE/2-SIZE,POOL_SIZE/2,POOL_SIZE-SIZE};
     return target->pool + (p<4 ? edges[p] : 1U<<(p-4+12));
 }
 static uint32_t tag(void) { return 0x48503000U+probe; }
@@ -38,7 +38,7 @@ const char *diag_start(struct channel *c)
     if (diag_busy() || (gen_rd(GEN_STATUS)&1)) return "BUSY";
     for(unsigned i=0;i<channel_count;i++)
         if(channels[i].enabled || channels[i].active>=0 || channels[i].fault ||
-           channels[i].banks[0].state!=FREE || channels[i].banks[1].state!=FREE) return "BUSY";
+           channels[i].used) return "BUSY";
     unsigned state=rd(c,CAP_STATUS)&15;
     if ((state!=CAP_STATE_IDLE && state!=CAP_STATE_END) || rd(c,CAP_ERRORS)) return "FAULT";
     for(unsigned off=GEN_PAUSE;off<=GEN_EXT_WIDTH;off+=4) saved_gen[off/4]=gen_rd(off);

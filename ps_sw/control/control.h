@@ -5,8 +5,10 @@
 #include "xtime_l.h"
 #include <stddef.h>
 
-#define BANK_SIZE 0x08000000U
-#define POOL_SIZE (2U * BANK_SIZE)
+#define POOL_SIZE 0x10000000U
+#define MAX_BANK_BYTES (POOL_SIZE / 2U)
+/* The smallest legal bank consists of a single two-frame event. */
+#define MAX_BANKS (POOL_SIZE / (128U + 2U * 768U))
 #define FIRST_POOL 0x10000000U
 #define SCI_HEADER 0xc0dec035U
 #define CAP_MAX_FRAMES 131072U  /* Capture IP N_FRAMES limit */
@@ -17,11 +19,10 @@ enum bank_state { FREE, PREPARE, ARMING, WRITING, HASHING, READY, SENDING, QUARA
 struct config { uint32_t frames, prev, events, triggers; };
 struct bank {
     enum bank_state state;
-    uint32_t base, events, bytes, cursor, crc, accepted_at_arm;
+    uint32_t base, events, bytes, cursor, crc;
     unsigned long long seq;
     struct config cfg;
     char run[33];
-    XTime deadline;
 };
 struct channel {
     uint32_t regs, pool, partial, partial_frames, last_complete, bank_stalls, fault, last_clear;
@@ -30,7 +31,12 @@ struct channel {
     int enabled, stopping, accepted, waiting_free, active;
     char run[33];
     struct config cfg;
-    struct bank banks[2];
+    XTime deadline;
+    uint32_t accepted_at_arm;
+    /* FIFO from head: checked (including in-flight), pending CRC, optional
+     * active/faulted tail. Each channel has at most one PL writer. */
+    uint32_t slot_bytes, capacity, head, used, checked;
+    struct bank banks[MAX_BANKS];
 };
 extern struct channel channels[];
 extern const size_t channel_count;
@@ -42,11 +48,20 @@ static inline void wr(const struct channel *c, uint32_t reg, uint32_t value) {
     Xil_Out32((UINTPTR)c->regs + reg, value);
 }
 static inline uint32_t stride(struct config cfg) { return 128U + 768U * cfg.frames; }
+static inline uint32_t slot_index(const struct channel *c, uint32_t offset) {
+    uint32_t index = c->head + offset;
+    return index < c->capacity ? index : index - c->capacity;
+}
+static inline struct bank *tail_bank(struct channel *c) {
+    return c->used ? &c->banks[slot_index(c, c->used - 1U)] : NULL;
+}
 static inline XTime now_ticks(void) { XTime t; XTime_GetTime(&t); return t; }
 int layout_init(void);
 const char *validate_config(struct config cfg);
 const char *begin_run(struct channel *c, const char *token);
-void release_bank(struct bank *b);
+void set_config(struct channel *c, struct config cfg);
+void acknowledge_bank(struct channel *c);
+void clear_quarantine(struct channel *c);
 void stop_run(struct channel *c);
 void service_channels(void);
 void command(char *line, char out[RESPONSE_SIZE]);

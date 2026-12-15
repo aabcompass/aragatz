@@ -19,8 +19,7 @@ int layout_init(void)
         struct channel *c = &channels[i];
         c->regs = bases[i]; c->number = i+1; c->active = -1;
         c->pool = FIRST_POOL + i * POOL_SIZE;
-        c->cfg = (struct config){4,0,100,1};
-        for (unsigned j = 0; j < 2; ++j) c->banks[j].base = c->pool + j * BANK_SIZE;
+        set_config(c, (struct config){4,0,100,1});
         uint32_t status=rd(c,CAP_STATUS);
         if (rd(c,CAP_VERSION) != ARAGATZ_IP_VERSION || (status&0x110) ||
             ((status&15)!=CAP_STATE_IDLE && (status&15)!=CAP_STATE_END)) return 0;
@@ -38,8 +37,21 @@ const char *validate_config(struct config cfg)
     if (cfg.frames < 2 || cfg.frames > CAP_MAX_FRAMES ||
         cfg.prev > 64 || cfg.prev >= cfg.frames || !cfg.events ||
         !cfg.triggers || cfg.triggers > 7 ||
-        (uint64_t)stride(cfg) * cfg.events > BANK_SIZE) return "RANGE";
+        (uint64_t)stride(cfg) * cfg.events > MAX_BANK_BYTES) return "RANGE";
     return NULL;
+}
+
+/* A stopped channel may stage a new configuration before the last ACK
+ * (e.g. check_max_event restores the user's settings). Never move live data. */
+void set_config(struct channel *c, struct config cfg)
+{
+    uint32_t bytes = stride(cfg) * cfg.events;
+    c->cfg = cfg;
+    if (!c->used && c->slot_bytes != bytes) {
+        c->slot_bytes = bytes;
+        c->capacity = POOL_SIZE / bytes;
+        c->head = 0;
+    }
 }
 
 const char *begin_run(struct channel *c, const char *token)
@@ -49,18 +61,35 @@ const char *begin_run(struct channel *c, const char *token)
         strcmp(token,c->run)==0) return "RUN_ID";
     uint32_t s=rd(c,CAP_STATUS)&15;
     if (c->fault || rd(c,CAP_ERRORS) || (s!=CAP_STATE_IDLE && s!=CAP_STATE_END)) return "FAULT";
-    if (c->banks[0].state!=FREE && c->banks[1].state!=FREE) return "BUSY";
+    if (stride(c->cfg) * c->cfg.events != c->slot_bytes) return "DRAIN_REQUIRED";
+    if (c->used == c->capacity) return "BUSY";
     memcpy(c->run,token,33);
     c->enabled=1; c->accepted=0; c->stopping=0;
     c->partial=0; c->partial_frames=0; c->last_complete=0;
     return NULL;
 }
 
-void release_bank(struct bank *b)
+void acknowledge_bank(struct channel *c)
 {
-    uint32_t base=b->base;
-    memset(b,0,sizeof *b);
-    b->base=base;
+    c->banks[c->head].state = FREE;
+    c->head = slot_index(c, 1U);
+    --c->checked;
+    --c->used;
+    if (!c->used) set_config(c, c->cfg);
+}
+
+/* An empty or failed capture only owns the newest reservation. */
+static void discard_tail(struct channel *c)
+{
+    tail_bank(c)->state = FREE;
+    --c->used;
+    if (!c->used) set_config(c, c->cfg);
+}
+
+void clear_quarantine(struct channel *c)
+{
+    struct bank *b = tail_bank(c);
+    if (b && b->state == QUARANTINE) discard_tail(c);
 }
 
 void stop_run(struct channel *c)
@@ -87,9 +116,9 @@ static void arm(struct channel *c, struct bank *b)
     if (rd(c,CAP_MEM_ADDR)!=b->base || rd(c,CAP_BUFFER_BYTES)!=b->bytes) {
         fault(c,b,2); return;
     }
-    b->accepted_at_arm=rd(c,CAP_TRIG_ACCEPTED);
+    c->accepted_at_arm=rd(c,CAP_TRIG_ACCEPTED);
     wr(c,CAP_COMMAND,CAP_CMD_START);
-    b->state=ARMING; b->deadline=now_ticks()+COUNTS_PER_SECOND;
+    b->state=ARMING; c->deadline=now_ticks()+COUNTS_PER_SECOND;
 }
 
 static void finish(struct channel *c, struct bank *b, unsigned state)
@@ -103,7 +132,7 @@ static void finish(struct channel *c, struct bank *b, unsigned state)
     /* LAST_* may still describe a previous run if STOP preceded the first trigger.
        Use the run count as the authoritative extent of complete events. */
     c->partial_frames=0; c->partial=0; c->last_complete=count;
-    if (state==CAP_STATE_IDLE && last==2 && rd(c,CAP_TRIG_ACCEPTED)-b->accepted_at_arm>count && addr==b->base+count*one && count<b->cfg.events) {
+    if (state==CAP_STATE_IDLE && last==2 && rd(c,CAP_TRIG_ACCEPTED)-c->accepted_at_arm>count && addr==b->base+count*one && count<b->cfg.events) {
         if (frames>b->cfg.frames || (len && len!=128U+768U*frames)) { fault(c,b,4); return; }
         c->partial_frames=frames; c->partial=1;
     } else if (count && (last!=1 || addr!=b->base+(count-1)*one ||
@@ -111,7 +140,7 @@ static void finish(struct channel *c, struct bank *b, unsigned state)
         fault(c,b,5); return;
     }
     b->events=count; b->bytes=count*one; b->cursor=0; b->crc=UINT32_MAX;
-    if (count) b->state=HASHING; else release_bank(b);
+    if (count) b->state=HASHING; else discard_tail(c);
     c->active=-1; c->stopping=0;
 }
 
@@ -121,22 +150,26 @@ static void step(struct channel *c)
     if (c->enabled && c->active<0) {
         if (state==CAP_STATE_END) { wr(c,CAP_COMMAND,CAP_CMD_STOP); return; }
         if (state!=CAP_STATE_IDLE || rd(c,CAP_ERRORS)) { c->fault=1; c->enabled=0; return; }
-        for (int j=0;j<2;j++) {
-            struct bank *b=&c->banks[j];
-            if (b->state!=FREE) continue;
-            c->waiting_free=0;
-            c->active=j; b->state=PREPARE; b->cfg=c->cfg; b->cursor=0;
-            b->seq=++c->sequence; memcpy(b->run,c->run,33);
-            b->bytes=stride(b->cfg)*b->cfg.events; b->events=0;
-            break;
+        if (c->used == c->capacity) {
+            if (!c->waiting_free) ++c->bank_stalls;
+            c->waiting_free = 1;
+            return;
         }
-        if (c->active<0 && !c->waiting_free) { c->waiting_free=1; ++c->bank_stalls; }
+        c->waiting_free = 0;
+        c->active = slot_index(c, c->used);
+        ++c->used;
+        struct bank *next = &c->banks[c->active];
+        *next = (struct bank){
+            .state = PREPARE, .base = c->pool + c->active * c->slot_bytes,
+            .cfg = c->cfg, .bytes = c->slot_bytes, .seq = ++c->sequence
+        };
+        memcpy(next->run, c->run, sizeof next->run);
     }
     if (c->active<0) return;
     struct bank *b=&c->banks[c->active];
     if (rd(c,CAP_ERRORS) || state==CAP_STATE_ERROR) { fault(c,b,1); return; }
     if (b->state==PREPARE) {
-        if (c->stopping) { release_bank(b); c->active=-1; c->stopping=0; return; }
+        if (c->stopping) { discard_tail(c); c->active=-1; c->stopping=0; return; }
         uint32_t n=b->bytes-b->cursor;
         if (n>WORK_BYTES) n=WORK_BYTES;
         Xil_DCacheFlushRange((INTPTR)(b->base+b->cursor),n);
@@ -146,7 +179,7 @@ static void step(struct channel *c)
     }
     if (b->state==ARMING) {
         if (state==CAP_STATE_IDLE) {
-            if (now_ticks()>b->deadline) fault(c,b,6);
+            if (now_ticks()>c->deadline) fault(c,b,6);
             return;
         }
         b->state=WRITING; c->accepted=1;
@@ -154,8 +187,10 @@ static void step(struct channel *c)
     if ((state==CAP_STATE_END || (c->stopping && state==CAP_STATE_IDLE)) && !(status&0x110U)) {
         finish(c,b,state); return;
     }
-    if (c->stopping==1 && state>=CAP_STATE_FILL && state<=CAP_STATE_AFTER) {
-        wr(c,CAP_COMMAND,CAP_CMD_STOP); c->stopping=2;
+    /* AFTER does not latch STOP. Retry at the next receptive state if a
+     * transition raced the register write; bit 5 means STOP is pending. */
+    if (c->stopping && !(status & (1U << 5)) && state>=CAP_STATE_FILL && state<=CAP_STATE_XFER) {
+        wr(c,CAP_COMMAND,CAP_CMD_STOP);
     }
 }
 
@@ -165,16 +200,20 @@ void service_channels(void)
     for (unsigned i=0;i<channel_count;i++) {
         struct channel *c=&channels[i];
         step(c);
-        for (unsigned j=0;j<2;j++) {
-            struct bank *b=&c->banks[j];
-            if (b->state!=HASHING) continue;
-            uint32_t n=b->bytes-b->cursor;
-            if (n>WORK_BYTES) n=WORK_BYTES;
-            const uint8_t *p=(const uint8_t *)(UINTPTR)(b->base+b->cursor);
-            Xil_DCacheInvalidateRange((INTPTR)p,n);
-            for (unsigned k=0;k<n;k++) b->crc=crc_table[(b->crc^p[k])&255U]^(b->crc>>8);
-            b->cursor+=n;
-            if (b->cursor==b->bytes) { b->crc=~b->crc; b->state=READY; }
+        /* Bound work per main-loop iteration independently of queue depth. */
+        if (c->checked == c->used) continue;
+        struct bank *b = &c->banks[slot_index(c, c->checked)];
+        if (b->state != HASHING) continue;
+        uint32_t n=b->bytes-b->cursor;
+        if (n>WORK_BYTES) n=WORK_BYTES;
+        const uint8_t *p=(const uint8_t *)(UINTPTR)(b->base+b->cursor);
+        Xil_DCacheInvalidateRange((INTPTR)p,n);
+        for (unsigned k=0;k<n;k++) b->crc=crc_table[(b->crc^p[k])&255U]^(b->crc>>8);
+        b->cursor+=n;
+        if (b->cursor == b->bytes) {
+            b->crc = ~b->crc;
+            b->state = READY;
+            ++c->checked;
         }
     }
 }

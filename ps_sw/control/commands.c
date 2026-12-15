@@ -85,7 +85,7 @@ static const char *configure(struct channel *c, unsigned n, char **args)
     if (c) {
         const char *error=validate_config(next);
         if (error) return error;
-        c->cfg=next;
+        set_config(c, next);
         wr(c,CAP_N_FRAMES,next.frames); wr(c,CAP_N_PREV,next.prev);
         wr(c,CAP_N_FRAGMENTS,next.events); wr(c,CAP_TRIGGER_ENABLE,next.triggers);
         wr(c,CAP_INT_PERIOD,period);
@@ -132,7 +132,7 @@ static const char *capture(struct channel *c,char *op,unsigned n,char **args,cha
         if (rd(c,CAP_ERRORS) || state==CAP_STATE_ERROR) wr(c,CAP_COMMAND,CAP_CMD_CLEAR_ERROR);
         if (rd(c,CAP_ERRORS) || (rd(c,CAP_STATUS)&15)!=CAP_STATE_IDLE) return "FAULT";
         c->fault=0;
-        for (int j=0;j<2;j++) if (c->banks[j].state==QUARANTINE) release_bank(&c->banks[j]);
+        clear_quarantine(c);
     } else return "COMMAND";
     return NULL;
 }
@@ -157,17 +157,67 @@ static const char *generator(char *op,unsigned n,char **a,char *out)
     else return "COMMAND";
     return NULL;
 }
+static void ring_summary(struct channel *c, char *out)
+{
+    unsigned d = c->number;
+    struct bank *last = tail_bank(c);
+    unsigned faulty = last && last->state == QUARANTINE;
+    unsigned sending = c->checked && c->banks[c->head].state == SENDING;
+    unsigned hashing = c->used - c->checked - (c->active >= 0) - faulty;
+    int head = c->used ? (int)c->head : -1;
+    int next = c->used < c->capacity ? (int)slot_index(c, c->used) : -1;
+    APPEND(" d%u_total=%u d%u_used=%u d%u_free=%u d%u_bank_bytes=%u",
+           d,c->capacity,d,c->used,d,c->capacity-c->used,d,c->slot_bytes);
+    APPEND(" d%u_ready=%u d%u_sending=%u d%u_crc=%u d%u_faulted=%u",
+           d,c->checked-sending,d,sending,d,hashing,d,faulty);
+    APPEND(" d%u_head=%d d%u_active=%d d%u_next=%d d%u_config_bytes=%u",
+           d,head,d,c->active,d,next,d,stride(c->cfg)*c->cfg.events);
+}
+
+static const char *ddr_command(unsigned n, char **a, char *out)
+{
+    int map = IS(a[1],"map"), list = IS(a[1],"banks");
+    if (!map && !list && !IS(a[1],"status")) return "SYNTAX";
+    if (n != 2 && !(n == 3 && !map) && !(n == 5 && list)) return "SYNTAX";
+    struct channel *selected = n >= 3 ? channel(a[2]) : NULL;
+    if (n >= 3 && !selected) return "NO_DEVICE";
+
+    /* A reply must fit in RESPONSE_SIZE even with 3 channels and 64-bit seq. */
+    uint32_t offset = 0, limit = selected ? 20 : 6;
+    if (n == 5 && (!parse_u32(a[3], &offset) || !parse_u32(a[4], &limit) ||
+                   !limit || limit > 20)) return "RANGE";
+    for (unsigned i = 0; i < channel_count; ++i) {
+        struct channel *c = &channels[i];
+        if (selected && c != selected) continue;
+        if (map) {
+            APPEND(" d%u=0x%08x..0x%08x d%u_hp=0x%08x..0x%08x",
+                   i+1,c->pool,c->pool+POOL_SIZE-1,i+1,hp_lo[i],hp_hi[i]);
+            continue;
+        }
+        ring_summary(c, out);
+        if (!list) continue;
+        APPEND(" d%u_offset=%u", i+1, offset);
+        for (uint32_t j = offset; j < c->used && j-offset < limit; ++j) {
+            uint32_t index = slot_index(c, j);
+            struct bank *b = &c->banks[index];
+            APPEND(" d%u_%u=0x%08x,%u,%s,%s,%llu,%u,%u", i+1,index,b->base,c->slot_bytes,
+                   bank_names[b->state],b->run,b->seq,b->events,b->bytes);
+        }
+    }
+    return NULL;
+}
+
 static const char *dispatch(unsigned n,char **a,char *out)
 {
-    if (n==1 && IS(a[0],"info")) { APPEND(" board=1 protocol=2 firmware=control-2.2 channels=%u",(unsigned)channel_count); return NULL; }
+    if (n==1 && IS(a[0],"info")) { APPEND(" board=1 protocol=2 firmware=control-3.0 channels=%u",(unsigned)channel_count); return NULL; }
     if (n==1 && (IS(a[0],"devices") || IS(a[0],"status"))) {
         int devices=IS(a[0],"devices");
         APPEND(" gen0=%u",gen_rd(devices ? GEN_VERSION : GEN_STATUS));
         for(unsigned i=0;i<channel_count;i++) {
             struct channel *c=&channels[i];
             APPEND(" d%u=%u",i+1,rd(c,devices ? CAP_VERSION : CAP_STATUS));
-            if (!devices) APPEND(" d%u_banks=%s,%s d%u_error=%u",i+1,bank_names[c->banks[0].state],
-                                 bank_names[c->banks[1].state],i+1,rd(c,CAP_ERRORS)|c->fault);
+            if (!devices) APPEND(" d%u_banks=%u/%u d%u_error=%u",i+1,c->used,
+                                 c->capacity,i+1,rd(c,CAP_ERRORS)|c->fault);
         }
         if (devices) APPEND(" capture_ops=config,configure,start,stop,trigger,status,stats,clear-errors,clear-stats gen_ops=config,configure,start,stop,pause,resume,status,stats,clear-stats");
         return NULL;
@@ -193,21 +243,7 @@ static const char *dispatch(unsigned n,char **a,char *out)
         APPEND(" value=0x%08x",c ? rd(c,r->offset) : gen_rd(r->offset));
         return NULL;
     }
-    if (n>=2 && n<=3 && IS(a[0],"ddr")) {
-        int map=IS(a[1],"map");
-        if ((!map && !IS(a[1],"banks")) || (n==3 && (map || !channel(a[2])))) return "SYNTAX";
-        for(unsigned i=0;i<channel_count;i++) {
-            struct channel *c=&channels[i];
-            if (n==3 && channel(a[2])!=c) continue;
-            if (map) { APPEND(" d%u=0x%08x..0x%08x d%u_hp=0x%08x..0x%08x",i+1,c->pool,c->pool+POOL_SIZE-1,i+1,hp_lo[i],hp_hi[i]); continue; }
-            for(unsigned j=0;j<2;j++) {
-                struct bank *b=&c->banks[j];
-                APPEND(" d%u%c=0x%08x,%u,%s,%s,%llu,%u,%u",i+1,'A'+j,b->base,BANK_SIZE,bank_names[b->state],
-                       b->run[0]?b->run:"none",b->seq,b->events,b->bytes);
-            }
-        }
-        return NULL;
-    }
+    if (n >= 2 && IS(a[0],"ddr")) return ddr_command(n,a,out);
     if (n==2 && IS(a[0],"time") && IS(a[1],"status")) {
         APPEND(" clock=%s gtu_ns=%u sync=unknown",AR_CLOCK,AR_GTU_NS);
         if (!AR_GTU_NS) {
