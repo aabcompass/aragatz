@@ -15,16 +15,16 @@ from bank_toc import bank_toc, format_toc
 from science import Archive, NetworkError, parse_header, receive
 
 
-def bank(channel=1, seq=1, events=3, clock="posix"):
-    stride=3200
+def bank(channel=1, seq=1, events=3, clock="posix", frames=4):
+    stride=128+768*frames
     payload=bytearray()
     for i in range(events):
         pre=(i<<32|0xc0dec035, (1792635714+i)<<32|12, 0x5452475200000080+i,
              0x5566778811223344,0,0,0)+(0x1234567812345678,)*9
         payload+=struct.pack("<16Q",*pre)
-        for f in range(4): payload+=struct.pack("<96Q",*((128+i+f)<<32|w for w in range(96)))
+        for f in range(frames): payload+=struct.pack("<96Q",*((128+i+f)<<32|w for w in range(96)))
     line=(f"BANK v=2 board=1 channel={channel} run={'a'*32} seq={seq} bytes={stride*events} "
-          f"events={events} frames=4 prev=0 triggers=1 crc={zlib.crc32(payload)} clock={clock} "
+          f"events={events} frames={frames} prev=0 triggers=1 crc={zlib.crc32(payload)} clock={clock} "
           f"gtu_ns={1050 if clock=='posix' else 0}")
     return line,payload
 
@@ -72,6 +72,30 @@ class ScienceTest(unittest.TestCase):
                 t.join(5)
                 self.assertFalse(t.is_alive())
                 if errors: raise errors[0]
+
+    def test_event_above_old_payload_limit(self):
+        line, data = bank(events=1, frames=5209)
+        header, state, _ = self.transfer(line, data, limit=len(data))
+        self.assertEqual(header["stride"], 4000640)
+        self.assertEqual(state, "saved")
+        self.assertEqual(next(self.root.glob("*.dat")).read_bytes(), data)
+
+    def test_hardware_and_bank_limits(self):
+        def header(frames, events=1, prev=64):
+            size = events * (128 + 768 * frames)
+            return (f"BANK v=2 board=1 channel=1 run={'a'*32} seq=1 bytes={size} "
+                    f"events={events} frames={frames} prev={prev} triggers=1 crc=0 clock=ticks gtu_ns=0")
+
+        self.assertEqual(parse_header(header(131072), 1)["stride"], 100663424)
+        self.assertEqual(parse_header(header(87381, events=2), 1)["bytes"], 134217472)
+        with self.assertRaisesRegex(ValueError, "extent"):
+            parse_header(header(87382, events=2), 1)
+        with self.assertRaisesRegex(ValueError, "metadata"):
+            parse_header(header(131073), 1)
+        with self.assertRaisesRegex(ValueError, "metadata"):
+            parse_header(header(131072, prev=65), 1)
+        with self.assertRaisesRegex(ValueError, "extent"):
+            parse_header(header(131072, events=2), 1)
 
     def test_reconnect_rotate_and_names(self):
         line,data=bank()

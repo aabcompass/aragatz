@@ -35,7 +35,7 @@ int layout_init(void)
 
 const char *validate_config(struct config cfg)
 {
-    if (cfg.frames < 2 || cfg.frames > MAX_PAYLOAD / 768U ||
+    if (cfg.frames < 2 || cfg.frames > CAP_MAX_FRAMES ||
         cfg.prev > 64 || cfg.prev >= cfg.frames || !cfg.events ||
         !cfg.triggers || cfg.triggers > 7 ||
         (uint64_t)stride(cfg) * cfg.events > BANK_SIZE) return "RANGE";

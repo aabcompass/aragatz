@@ -131,6 +131,23 @@ static void check_udp(void) {
 static void open_data(struct tcp_pcb *peer){memset(peer,0,sizeof *peer);queued=closed=0;assert(ports[1].accept(ports[1].arg,peer,0)==0);}
 static void feed(struct tcp_pcb*p,const char*s){struct pbuf buf={strlen(s),(const unsigned char*)s};assert(p->recv(p->arg,p,&buf,0)==0);}
 static void wait_write(void){for(int i=0;i<32 && (channels[0].active<0 || channels[0].banks[channels[0].active].state!=WRITING);i++)transfer_data();assert(channels[0].active>=0 && channels[0].banks[channels[0].active].state==WRITING);}
+static void check_event_size_limits(void)
+{
+    cmd("capture 1 configure N_FRAMES 5209 N_FRAGMENTS 1", "OK");
+    /* Largest frame count for two events including both preambles. */
+    cmd("capture 1 configure N_FRAMES 87381 N_FRAGMENTS 2", "OK");
+    cmd("capture 1 configure N_FRAMES 87382", "ERR RANGE");
+    cmd("capture 1 configure N_FRAGMENTS 1", "OK");
+    cmd("reg write d1 N_FRAMES 131072", "OK");
+    assert(CREG(CAP_N_FRAMES)==131072 && stride(channels[0].cfg)==100663424);
+    cmd("capture 1 configure N_FRAMES 131073", "ERR RANGE");
+    cmd("capture 1 configure N_FRAGMENTS 2", "ERR RANGE");
+    /* With a 32-bit product this bank size would wrap to zero. */
+    cmd("capture 1 configure N_FRAGMENTS 33554432", "ERR RANGE");
+    cmd("capture 1 configure N_PREV 65", "ERR RANGE");
+    assert(CREG(CAP_N_FRAMES)==131072 && CREG(CAP_N_FRAGMENTS)==1);
+    assert(channels[0].cfg.frames==131072 && channels[0].cfg.events==1);
+}
 int main(void){
     void *start=mmap((void*)(UINTPTR)FIRST_POOL,POOL_SIZE,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED_NOREPLACE,-1,0);
     assert(start==(void*)(UINTPTR)FIRST_POOL); CREG(CAP_VERSION)=GREG(GEN_VERSION)=ARAGATZ_IP_VERSION;
@@ -142,6 +159,7 @@ int main(void){
     assert(channels[0].fault); alias=0;cmd("capture 1 clear-errors","OK");
     cmd("capture 1 configure N_FRAGMENTS 2 N_FRAMES 1","ERR RANGE");
     assert(channels[0].cfg.events==100);
+    check_event_size_limits();
     cmd("reg write d1 MEM_ADDR 128","ERR FIELD");
     cmd("capture 1 configure N_FRAGMENTS 2 N_FRAMES 4","OK");
     cmd("capture 1 start 012345678901234567890123456789ab","OK");wait_write();

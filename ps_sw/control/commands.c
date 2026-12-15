@@ -159,7 +159,7 @@ static const char *generator(char *op,unsigned n,char **a,char *out)
 }
 static const char *dispatch(unsigned n,char **a,char *out)
 {
-    if (n==1 && IS(a[0],"info")) { APPEND(" board=1 protocol=2 firmware=control-2.1 channels=%u",(unsigned)channel_count); return NULL; }
+    if (n==1 && IS(a[0],"info")) { APPEND(" board=1 protocol=2 firmware=control-2.2 channels=%u",(unsigned)channel_count); return NULL; }
     if (n==1 && (IS(a[0],"devices") || IS(a[0],"status"))) {
         int devices=IS(a[0],"devices");
         APPEND(" gen0=%u",gen_rd(devices ? GEN_VERSION : GEN_STATUS));

@@ -9,7 +9,7 @@
 #define POOL_SIZE (2U * BANK_SIZE)
 #define FIRST_POOL 0x10000000U
 #define SCI_HEADER 0xc0dec035U
-#define MAX_PAYLOAD 4000000U
+#define CAP_MAX_FRAMES 131072U  /* Capture IP N_FRAMES limit */
 #define WORK_BYTES 8192U
 #define RESPONSE_SIZE 3072U
 

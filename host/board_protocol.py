@@ -1,6 +1,8 @@
 """Small ASCII control envelope for Aragatz v2. Science payloads follow as binary."""
 import socket
 
+CAP_MAX_FRAMES = 131072  # Capture IP N_FRAMES limit
+
 
 def read_line(stream):
     raw = stream.readline(4097)

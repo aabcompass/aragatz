@@ -7,7 +7,7 @@ import sqlite3
 import sys
 import time
 import uuid
-from board_protocol import request
+from board_protocol import CAP_MAX_FRAMES, request
 from bank_toc import bank_toc, format_toc
 
 
@@ -70,15 +70,15 @@ For a trigger in frame 128 this saves frames 126, 127, 128 and 129.
 With --prev 0 it saves frames 128 through 131, including all of frame 128.
 Each event is 128 + 4 x 768 = 3200 bytes. A full bank holds 320000 bytes.""")
     configure.add_argument("--frames", type=integer, metavar="F",
-                           help="Total frames per event (2..5208), including the trigger "
+                           help=f"Total frames per event (2..{CAP_MAX_FRAMES}), including the trigger "
                                 "frame. Each frame contains 96 64-bit words (768 bytes).")
     configure.add_argument("--prev", type=integer, metavar="P",
                            help="Full frames before the trigger frame (0..64, P < F). "
                                 "The event also includes F - P - 1 full frames after it.")
     configure.add_argument("--events-per-bank", type=integer, metavar="K",
                            help="Complete events per DDR bank. K must be at least 1 and "
-                                "K x (128 + 768 x F) must fit in one bank. Use 1 to make "
-                                "each event available separately.")
+                                "K x (128 + 768 x F) must fit in one bank. Use 1 for "
+                                "the maximum frame count or to read each event separately.")
     configure.add_argument("--trigger", type=triggers, metavar="SOURCES",
                            help="Enabled inputs, comma-separated without spaces. "
                                 "alg = algorithmic AXI stream, ext = external pulse, "

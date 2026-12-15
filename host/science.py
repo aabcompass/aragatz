@@ -12,7 +12,7 @@ import struct
 import tempfile
 import time
 import zlib
-from board_protocol import read_line, fields
+from board_protocol import CAP_MAX_FRAMES, read_line, fields
 
 FRAME = struct.Struct("<96Q")
 CHUNK = 65536
@@ -26,7 +26,7 @@ def parse_header(line, mask):
     if (h["v"] != 2 or h["board"] != 1 or h["channel"] not in (1,2,3) or
         not mask & (1 << (h["channel"]-1)) or not re.fullmatch("[0-9a-f]{32}",h["run"]) or
         not 0 <= h["seq"] <= 0x7fffffffffffffff or not 0 <= h["crc"] <= 0xffffffff or
-        not 2 <= h["frames"] <= 4000000//768 or not 0 <= h["prev"] <= min(64,h["frames"]-1) or
+        not 2 <= h["frames"] <= CAP_MAX_FRAMES or not 0 <= h["prev"] <= min(64,h["frames"]-1) or
         not 1 <= h["triggers"] <= 7 or h["clock"] not in ("ticks","posix") or
         (h["clock"]=="posix" and h["gtu_ns"]<=0)):
         raise ValueError("unsupported bank metadata")
