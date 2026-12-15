@@ -1,6 +1,5 @@
 #include "control.h"
 #include "xil_cache.h"
-#include "xil_printf.h"
 #include <string.h>
 
 extern char __aragatz_capture_base[], __aragatz_capture_limit[];
@@ -72,7 +71,8 @@ void stop_run(struct channel *c)
 
 static void fault(struct channel *c, struct bank *b, uint32_t reason)
 {
-    xil_printf("d%u fault=%x status=%x errors=%x\r\n",c->number,reason,rd(c,CAP_STATUS),rd(c,CAP_ERRORS));
+    log_printf("d%u fault=%x status=%x errors=%x\r\n",c->number,(unsigned)reason,
+               (unsigned)rd(c,CAP_STATUS),(unsigned)rd(c,CAP_ERRORS));
     b->state=QUARANTINE; c->fault=reason; c->enabled=0; c->stopping=0; c->active=-1;
 }
 

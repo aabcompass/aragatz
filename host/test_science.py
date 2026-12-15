@@ -1,13 +1,17 @@
 """Loopback tests for the bank reader, durable ACKs and file rotation."""
 import io
+import json
 from pathlib import Path
 import socket
 import struct
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
 import zlib
 
+from bank_toc import bank_toc, format_toc
 from science import Archive, NetworkError, parse_header, receive
 
 
@@ -107,6 +111,61 @@ class ScienceTest(unittest.TestCase):
         self.assertFalse(new_file.exists())
         self.transfer(line2,data2)
         self.assertEqual(self.archive.db.execute("SELECT SUM(size) FROM files").fetchone()[0],12800)
+
+    def test_toc_matches_run_channel_and_sequence_while_recording(self):
+        self.transfer(*bank(seq=61))
+        self.transfer(*bank(seq=62))
+        self.transfer(*bank(channel=3,seq=61))
+        live = {
+            "d1A": f"0x10000000,134217728,ready,{'a'*32},61,3,9600",
+            "d1B": f"0x18000000,134217728,sending,{'b'*32},62,3,9600",
+        }
+        snapshot = bank_toc(live, self.root, 1, 1)
+        self.assertEqual([row["indexed"] for row in snapshot["ddr"]], [True, False])
+        self.assertEqual([row["seq"] for row in snapshot["archive"]], [62])
+        self.assertEqual(len(snapshot["archive"][0]["parts"]), 2)
+        self.assertIn(" @ 3200 + 3200", format_toc(snapshot))
+        self.assertIn("ready", format_toc(snapshot))
+        # A stale prefix must survive inspection. Recovery belongs to the writer.
+        path = self.root / snapshot["archive"][0]["parts"][0][0]
+        with path.open("ab") as f:
+            f.write(b"pending")
+        cli = Path(__file__).with_name("aragatz")
+        result = subprocess.run(
+            [sys.executable, str(cli), "--json", "ddr", "toc", "--channel", "1",
+             "--archive", str(self.root), "--offline"], check=True, capture_output=True, text=True)
+        saved = json.loads(result.stdout)
+        self.assertNotIn("ddr", saved)
+        self.assertEqual([r["seq"] for r in saved["archive"]], [62, 61])
+        self.assertTrue(path.read_bytes().endswith(b"pending"))
+
+    def test_toc_only_requests_control_metadata(self):
+        cli = Path(__file__).with_name("aragatz")
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            listener.settimeout(4)
+            with subprocess.Popen(
+                [sys.executable, str(cli), "--board", "127.0.0.1", "--port",
+                 str(listener.getsockname()[1]), "--json", "ddr", "toc", "--channel", "1"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+            ) as process:
+                with listener.accept()[0] as peer, peer.makefile("rb") as stream:
+                    peer.settimeout(4)
+                    self.assertEqual(stream.readline(), b"ddr banks 1\n")
+                    peer.sendall((f"OK d1A=0x10000000,134217728,writing,{'a'*32},91,0,320000 "
+                                  "d1B=0x18000000,134217728,free,none,0,0,0\n").encode())
+                    self.assertEqual(stream.read(1), b"")
+                out, err = process.communicate(timeout=4)
+                self.assertEqual(process.returncode, 0, err)
+        writing, free = json.loads(out)["ddr"]
+        self.assertIsNone(writing["bytes"])
+        self.assertIsNone(writing["indexed"])
+        self.assertIsNone(free["seq"])
+        missing = self.root/"missing"
+        with self.assertRaises(FileNotFoundError):
+            bank_toc(None, missing, 1, 10)
+        self.assertFalse(missing.exists())
 
     def test_clock_modes(self):
         line,data=bank(clock="ticks",events=1)

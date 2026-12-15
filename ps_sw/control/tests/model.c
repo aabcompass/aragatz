@@ -14,8 +14,38 @@ static uint32_t capr[64],genr[64];
 static int alias, queued, closed, throttle, flushes, invalidates;
 static unsigned char tx[40000];
 static struct tcp_pcb ports[2];
-void log_service(void) {}
-const char *log_control(unsigned n,char **a,char *s){ (void)n;(void)a;(void)s;return "UNUSED";}
+static struct udp_pcb logger;
+static struct pbuf packet;
+static unsigned char udp_payload[241];
+static unsigned packets, uart_bytes;
+static err_t send_result;
+
+void __real_outbyte(char c) { (void)c; ++uart_bytes; }
+int ipaddr_aton(const char *s,ip_addr_t *ip) {
+    *ip=2;
+    return !strcmp(s,"192.168.7.2");
+}
+const char *ipaddr_ntoa(const ip_addr_t *ip) {
+    assert(*ip==2);
+    return "192.168.7.2";
+}
+struct udp_pcb *udp_new(void) { return &logger; }
+struct pbuf *pbuf_alloc(int layer,u16_t n,int type) {
+    assert(layer==PBUF_TRANSPORT && type==PBUF_RAM && n<sizeof udp_payload);
+    packet=(struct pbuf){n,udp_payload};
+    return &packet;
+}
+err_t pbuf_take(struct pbuf *p,const void *data,u16_t n) {
+    assert(p==&packet && n==p->tot_len);
+    memcpy(udp_payload,data,n);
+    udp_payload[n]=0;
+    return ERR_OK;
+}
+err_t udp_sendto(struct udp_pcb *pcb,struct pbuf *p,const ip_addr_t *ip,u16_t port) {
+    assert(pcb==&logger && p==&packet && *ip==2 && port==5004);
+    ++packets;
+    return send_result;
+}
 void XTime_GetTime(XTime *t){static XTime time;*t=++time;}
 void Xil_DCacheFlushRange(INTPTR addr,uint32_t n){assert(addr>=FIRST_POOL&&n%128==0);flushes++;}
 void Xil_DCacheInvalidateRange(INTPTR addr,uint32_t n){assert(addr>=FIRST_POOL&&n%128==0);invalidates++;}
@@ -71,6 +101,33 @@ static void cmd(const char *s,const char *prefix){
     char input[512],out[RESPONSE_SIZE];strcpy(input,s);command(input,out);
     if(strncmp(out,prefix,strlen(prefix))){fprintf(stderr,"%s => %s\n",s,out);abort();}
 }
+static void check_udp(void) {
+    cmd("debug udp on","ERR NO_DESTINATION");
+    cmd("debug udp test","ERR UDP_DISABLED");
+    cmd("debug udp set 192.168.7.2 5004","OK enabled=0");
+    cmd("debug udp on","OK enabled=1");
+    assert(!packets);
+    transfer_data();
+    assert(packets==1 && !strcmp((char *)udp_payload,"Aragatz UDP on\r\n"));
+    cmd("debug udp test","OK enabled=1");
+    transfer_data();
+    assert(packets==2 && !strcmp((char *)udp_payload,"Aragatz UDP test\r\n"));
+    assert(uart_bytes==strlen("Aragatz UDP on\r\nAragatz UDP test\r\n"));
+    cmd("gen start","OK");
+    cmd("gen stop","OK");
+    transfer_data();
+    assert(packets==3 && !strcmp((char *)udp_payload,"gen0 start OK\r\ngen0 stop OK\r\n"));
+    cmd("debug udp status","OK enabled=1 host=192.168.7.2 port=5004 dropped_bytes=0 queued_bytes=0 tx_packets=3");
+    send_result=ERR_MEM;
+    cmd("debug udp test","OK enabled=1");
+    transfer_data();
+    cmd("debug udp status","OK enabled=1 host=192.168.7.2 port=5004 dropped_bytes=18 queued_bytes=0 tx_packets=3 tx_bytes=63 send_errors=1 last_err=-1");
+    send_result=ERR_OK;
+    cmd("debug udp off","OK enabled=0");
+    cmd("gen stop","OK");
+    transfer_data();
+    assert(packets==4);
+}
 static void open_data(struct tcp_pcb *peer){memset(peer,0,sizeof *peer);queued=closed=0;assert(ports[1].accept(ports[1].arg,peer,0)==0);}
 static void feed(struct tcp_pcb*p,const char*s){struct pbuf buf={strlen(s),(const unsigned char*)s};assert(p->recv(p->arg,p,&buf,0)==0);}
 static void wait_write(void){for(int i=0;i<32 && (channels[0].active<0 || channels[0].banks[channels[0].active].state!=WRITING);i++)transfer_data();assert(channels[0].active>=0 && channels[0].banks[channels[0].active].state==WRITING);}
@@ -78,6 +135,7 @@ int main(void){
     void *start=mmap((void*)(UINTPTR)FIRST_POOL,POOL_SIZE,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED_NOREPLACE,-1,0);
     assert(start==(void*)(UINTPTR)FIRST_POOL); CREG(CAP_VERSION)=GREG(GEN_VERSION)=ARAGATZ_IP_VERSION;
     assert(!start_application());
+    check_udp();
     cmd("info","OK board=1"); cmd("capture 2 start x","ERR NO_DEVICE");
     cmd("diag hp0 1","OK");cmd("gen start","ERR BUSY"); for(int i=0;i<200;i++)transfer_data(); cmd("diag status","OK state=pass");
     alias=1;cmd("diag hp0 1","OK");for(int i=0;i<200;i++) transfer_data();cmd("diag status","OK state=failed");

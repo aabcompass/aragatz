@@ -3,10 +3,12 @@
 import argparse
 import json
 import socket
+import sqlite3
 import sys
 import time
 import uuid
 from board_protocol import request
+from bank_toc import bank_toc, format_toc
 
 
 def integer(s):
@@ -34,7 +36,7 @@ def build_parser():
         "capture": ("Operate one Capture", "config configure start stop status stats clear-stats clear-errors trigger"),
         "gen": ("Operate the test generator", "config configure start stop status stats clear-stats pause resume"),
         "reg": ("Inspect named registers", "list read write"),
-        "ddr": ("Inspect DDR windows and banks", "map banks"),
+        "ddr": ("Inspect DDR windows, banks and saved data", "map banks toc"),
         "time": ("Inspect the timestamp source", "status"),
         "diag": ("Run the HP0 boundary and alias check", "hp0 status"),
         "debug": ("Control the UDP copy of UART output", "udp"),
@@ -45,8 +47,13 @@ def build_parser():
             cmd = subs.add_parser(name)
             if group == "capture" or (group,name) == ("diag","hp0"):
                 cmd.add_argument("--channel", type=int, required=True, choices=(1,2,3))
-            if group == "ddr" and name == "banks":
+            if group == "ddr" and name in ("banks", "toc"):
                 cmd.add_argument("--channel", type=int, choices=(1,2,3))
+            if group == "ddr" and name == "toc":
+                cmd.description = "List resident banks without reading or releasing them. Optionally compare the PC index."
+                cmd.add_argument("--archive", metavar="DIR", help="read the aragatz-read index in DIR")
+                cmd.add_argument("--offline", action="store_true", help="show only the PC index, without connecting to the board")
+                cmd.add_argument("--limit", type=int, metavar="N", help="show the last N indexed banks (default: 10)")
             if group == "gen":
                 cmd.add_argument("--device", default="gen0", choices=["gen0"])
             if (group,name) == ("capture","configure"):
@@ -64,8 +71,10 @@ def build_parser():
                 if name == "write": cmd.add_argument("value",type=integer)
             if group == "debug":
                 actions=cmd.add_subparsers(dest="action",required=True)
-                for action in ("on","off","status","set"):
+                for action in ("on","off","status","set","test"):
                     sub=actions.add_parser(action)
+                    if action=="test":
+                        sub.description="Queue a UDP test line without running the generator or reading DDR."
                     if action=="set":
                         sub.add_argument("--host",required=True,help="IPv4 log receiver")
                         sub.add_argument("--port",dest="udp_port",type=int,default=5004)
@@ -83,7 +92,16 @@ def execute(args):
     if group == "debug":
         tail = [socket.gethostbyname(args.host),args.udp_port] if args.action=="set" else []
         return call(group,op,args.action,*tail)
-    if group == "ddr": return call(group,op,*([args.channel] if getattr(args,"channel",None) else []))
+    if group == "ddr":
+        if op == "toc":
+            if (args.offline or args.limit is not None) and not args.archive:
+                raise ValueError("--offline and --limit require --archive DIR")
+            if args.limit is not None and args.limit < 1:
+                raise ValueError("--limit must be positive")
+            # Use the original control command, including with existing v2 firmware.
+            live = None if args.offline else call("ddr", "banks", *([args.channel] if args.channel else []))
+            return bank_toc(live, args.archive, args.channel, args.limit or 10)
+        return call(group,op,*([args.channel] if getattr(args,"channel",None) else []))
     if group in ("time","diag") and op=="status": return call(group,op)
     base = [group,args.channel,op] if group=="capture" else [group,op]
     if op == "configure":
@@ -127,9 +145,14 @@ def main():
     args=p.parse_args()
     if not 0<args.port<65536 or not 0<args.timeout<float("inf"): p.error("invalid port or timeout")
     result=execute(args)
-    print(json.dumps(result,sort_keys=True) if args.json else " ".join(f"{k}={v}" for k,v in result.items()) or "OK")
+    if args.json:
+        print(json.dumps(result,sort_keys=True))
+    elif args.group == "ddr" and args.op == "toc":
+        print(format_toc(result))
+    else:
+        print(" ".join(f"{k}={v}" for k,v in result.items()) or "OK")
 
 
 if __name__=="__main__":
     try: main()
-    except (ValueError,OSError,EOFError) as exc: sys.exit(f"aragatz: {exc}")
+    except (ValueError,OSError,EOFError,sqlite3.Error) as exc: sys.exit(f"aragatz: {exc}")

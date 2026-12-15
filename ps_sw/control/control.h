@@ -56,5 +56,6 @@ void diag_service(void);
 const char *diag_start(struct channel *c);
 void diag_status(char *out);
 const char *log_control(unsigned argc, char **args, char *out);
+void log_printf(const char *format, ...) __attribute__((format(printf, 1, 2)));
 void log_service(void);
 #endif

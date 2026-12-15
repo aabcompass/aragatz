@@ -144,7 +144,7 @@ static void pump(struct session *s)
     if(now_ticks()-s->touched>=120ULL*COUNTS_PER_SECOND) { drop(s); return; }
     if(s->phase==REQUEST) return;
     if(s->phase==VERDICT && s->verified && s->acked==s->queued) {
-        xil_printf("run %s bank_lo=%u bytes=%u verified\r\n",s->bank->run,(unsigned)s->bank->seq,s->bank->bytes);
+        log_printf("run %s bank_lo=%u bytes=%u verified\r\n",s->bank->run,(unsigned)s->bank->seq,(unsigned)s->bank->bytes);
         release_bank(s->bank); s->bank=NULL;
         reply(s,"OK",LINE);
     }

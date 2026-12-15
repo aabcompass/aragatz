@@ -17,14 +17,15 @@ class ModelTest(unittest.TestCase):
             (include / "lwip").mkdir()
             # All simulated BSP declarations live in a single guarded header.
             for name in ("board_layout.h", "platform_config.h", "xparameters.h", "xil_io.h",
-                         "xtime_l.h", "xil_cache.h", "xil_printf.h", "lwip/tcp.h"):
+                         "xtime_l.h", "xil_cache.h", "xil_printf.h", "lwip/tcp.h",
+                         "lwip/udp.h", "lwip/pbuf.h"):
                 (include / name).write_text('#include "model.h"\n')
             exe = include / "model"
             subprocess.run([
-                "cc", "-Wall", "-Wextra", "-Werror", "-O2", "-no-pie",
+                "cc", "-Wall", "-Wextra", "-Werror", "-O2", "-no-pie", "-DARAGATZ_HOST_TEST",
                 "-I", str(include), "-I", str(APP), "-I", str(APP/"tests"),
                 "-I", str(APP.parent/"baremetal/include"), str(APP/"tests/model.c"),
-                *(str(APP/name) for name in ("banks.c", "commands.c", "diag.c", "network.c")),
+                *(str(APP/name) for name in ("banks.c", "commands.c", "diag.c", "network.c", "debug.c")),
                 "-Wl,--defsym,__aragatz_capture_base=0x10000000,--defsym,__aragatz_capture_limit=0x20000000",
                 "-o", str(exe)], check=True)
             subprocess.run([str(exe)], check=True, timeout=10)

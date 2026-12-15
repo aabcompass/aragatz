@@ -28,6 +28,16 @@ void pbuf_free(struct pbuf*);
 err_t tcp_write(struct tcp_pcb*,const void*,u16_t,int);
 err_t tcp_output(struct tcp_pcb*);
 u16_t tcp_sndbuf(struct tcp_pcb*);
+typedef uint32_t ip_addr_t;
+struct udp_pcb { unsigned port; };
+enum { PBUF_TRANSPORT, PBUF_RAM };
+int ipaddr_aton(const char *,ip_addr_t *);
+const char *ipaddr_ntoa(const ip_addr_t *);
+#define ip_addr_cmp(a,b) (*(a)==*(b))
+struct udp_pcb *udp_new(void);
+struct pbuf *pbuf_alloc(int,u16_t,int);
+err_t pbuf_take(struct pbuf *,const void *,u16_t);
+err_t udp_sendto(struct udp_pcb *,struct pbuf *,const ip_addr_t *,u16_t);
 
 #define AR_CAPTURE_BASES XPAR_CAMERA_CAPTURE_BD_0_BASEADDR
 #define AR_CAPTURE_HP_LOW 0U
