@@ -13,13 +13,11 @@ from bank_toc import decode_bank
 from board_protocol import CAP_MAX_FRAMES, request
 from science import Archive, NetworkError, receive
 
-PREV = 64
 TRIGGER = 128
 WORD = 47
 SIZE = 128 + CAP_MAX_FRAMES * 768
 GEN = dict(MODE=0, FRAME_WORDS=96, RATE_NUM=24, RATE_DEN=125, TRIG_MODE=1,
            TRIG_FIRST=TRIGGER, TRIG_PERIOD=0, TRIG_WORD=WORD, EXT_WIDTH=4)
-CAP = dict(N_FRAMES=CAP_MAX_FRAMES, N_PREV=PREV, N_FRAGMENTS=1, TRIGGER_ENABLE=1)
 
 
 def wait_for(label, probe, timeout=30):
@@ -71,7 +69,7 @@ def check_result(call, bank, before, alg_before):
     print(f"DDR 0x{base:08x}..0x{base+SIZE-1:08x} LAST_STATUS=COMPLETE", flush=True)
 
 
-def take_event(call, run):
+def take_event(call, run, prev=64):
     info = call("info")
     print(f"Firmware {info['firmware']}, protocol {info['protocol']}", flush=True)
     if info["protocol"] != "2" or info["firmware"] in ("control-2", "control-2.1"):
@@ -115,13 +113,14 @@ def take_event(call, run):
     try:
         if old_gen["PAUSE"] == "1":
             call("gen", "resume")
-        configure(call, CAP, "capture", 1)
+        capture = dict(N_FRAMES=CAP_MAX_FRAMES, N_PREV=prev, N_FRAGMENTS=1, TRIGGER_ENABLE=1)
+        configure(call, capture, "capture", 1)
         generator_requested = False
         try:
             call("capture", 1, "start", run)
             # FILL needs input frames before it can progress to WAIT.
             wait_for("Capture START", lambda: status()["accepted"] == "1")
-            print(f"d1 armed, run={run}, frames={CAP_MAX_FRAMES}, prev={PREV}", flush=True)
+            print(f"d1 armed, run={run}, frames={CAP_MAX_FRAMES}, prev={prev}", flush=True)
             started = time.monotonic()
             generator_requested = True
             call("gen", "start")
@@ -163,7 +162,17 @@ def main():
     parser.add_argument("--board", default="192.168.7.10", help="Board address (default: %(default)s)")
     parser.add_argument("--out", type=Path, default=Path("max-event"),
                         help="Parent directory for a fresh run directory (default: %(default)s)")
+    parser.add_argument("--prev", type=int, default=64, metavar="P",
+                        help="Full frames before trigger frame 128 (0..64, default: %(default)s)")
+    parser.add_argument("--progress", action="store_true",
+                        help="Show received bytes, verification, disk and ACK stages on stderr")
+    parser.add_argument("--timeout", type=float, default=120,
+                        help="Timeout per data socket operation in seconds (default: %(default)s)")
     args = parser.parse_args()
+    if not 0 <= args.prev <= 64:
+        parser.error("--prev must be between 0 and 64")
+    if not 0 < args.timeout < float("inf"):
+        parser.error("--timeout must be positive and finite")
 
     def call(*tokens):
         return request(args.board, 5002, 5, tokens)
@@ -173,7 +182,7 @@ def main():
 
     def check_bank(header, stream):
         expected = dict(run=run, seq=bank["seq"], channel=1, frames=CAP_MAX_FRAMES,
-                        events=1, prev=PREV, bytes=SIZE, triggers=1)
+                        events=1, prev=args.prev, bytes=SIZE, triggers=1)
         if any(header[k] != value for k, value in expected.items()):
             raise ValueError(f"Unexpected data header: {header}")
         stream.seek(16)
@@ -181,11 +190,15 @@ def main():
         if trigger != (0x54524752 << 32 | TRIGGER):
             raise ValueError(f"Unexpected trigger data: {trigger:#018x}")
 
+    def report(message):
+        print(f"[{time.monotonic()-started:8.2f}s] {message}", file=sys.stderr, flush=True)
+
     with closing(Archive(path)) as archive:
-        bank = take_event(call, run)
+        bank = take_event(call, run, args.prev)
         print("Reading the completed bank and checking every COUNTER word...", flush=True)
         started = time.monotonic()
-        result = receive(args.board, 5003, 120, 1, archive, SIZE, True, check_bank=check_bank)
+        result = receive(args.board, 5003, args.timeout, 1, archive, SIZE, True,
+                         check_bank=check_bank, progress=report if args.progress else None)
     if result is None:
         raise ValueError("The completed bank was unavailable")
     header, _, rx_time = result
@@ -195,7 +208,7 @@ def main():
         raise ValueError(f"Expected one {SIZE}-byte .dat file in {path}")
     if any(b["state"] != "free" for b in banks(call)):
         raise ValueError("Expected both d1 banks to be free after ACK")
-    first = TRIGGER - PREV
+    first = TRIGGER - args.prev
     print(f"PASS frames={first}..{first+CAP_MAX_FRAMES-1} trigger_frame={TRIGGER} "
           f"words={CAP_MAX_FRAMES*96} CRC32={header['crc']:08x} ACK=OK banks=free")
     print(f"RX {SIZE/rx_time/1e6:.2f} MB/s, read through disk and ACK {SIZE/elapsed/1e6:.2f} MB/s")
@@ -205,5 +218,7 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+    except KeyboardInterrupt:
+        sys.exit(130)
     except (OSError, EOFError, ValueError, KeyError, NetworkError, sqlite3.Error) as exc:
         sys.exit(f"FAIL: {exc}")

@@ -42,7 +42,7 @@ class ScienceTest(unittest.TestCase):
         if self.archive: self.archive.close()
         self.archive=Archive(self.root)
 
-    def transfer(self,line,payload,mode="ok",limit=6500,*,check_bank=None):
+    def transfer(self,line,payload,mode="ok",limit=6500,*,check_bank=None,progress=None):
         with socket.socket() as listener:
             listener.bind(("127.0.0.1",0))
             listener.listen()
@@ -68,7 +68,7 @@ class ScienceTest(unittest.TestCase):
             t.start()
             try:
                 return receive("127.0.0.1",listener.getsockname()[1],3,7,self.archive,limit,True,
-                               check_bank=check_bank)
+                               check_bank=check_bank,progress=progress)
             finally:
                 t.join(5)
                 self.assertFalse(t.is_alive())
@@ -133,6 +133,20 @@ class ScienceTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"COUNTER"): self.transfer(line2,corrupt,"reject")
         with self.assertRaisesRegex(ValueError,"file limit"): self.transfer(line,data,"reject",3199)
         self.assertEqual(list(self.root.glob("*.dat")),[])
+
+    def test_partial_rx_and_confirmation_are_distinguishable(self):
+        line, data = bank(events=1)
+        messages = []
+        with self.assertRaisesRegex(NetworkError, "RX 317/3200 bytes"):
+            self.transfer(line, data[:317], "cut", progress=messages.append)
+        self.assertFalse(any("ACK" in message for message in messages))
+        self.assertEqual(list(self.root.glob("*.dat")), [])
+        with self.assertRaisesRegex(NetworkError, "saved, confirming release"):
+            self.transfer(line, data, "lost", progress=messages.append)
+        self.assertTrue(any("RX 3200/3200 bytes, CRC32 OK" in message for message in messages))
+        self.assertIn("waiting for OK", messages[-1])
+        self.assertEqual(self.transfer(line, data, progress=messages.append)[1], "replayed")
+        self.assertEqual(next(self.root.glob("*.dat")).read_bytes(), data)
 
     def test_crash_recovery_and_exclusion(self):
         with self.assertRaises(BlockingIOError): Archive(self.root)

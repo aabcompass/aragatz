@@ -41,11 +41,11 @@ class NetworkError(Exception):
 
 
 @contextlib.contextmanager
-def network_io():
+def network_io(stage):
     try:
         yield
     except (OSError, EOFError) as exc:
-        raise NetworkError(str(exc)) from exc
+        raise NetworkError(f"{stage}: {exc}") from exc
 
 
 def chunks(stream, length):
@@ -180,9 +180,9 @@ class Archive:
         return "saved"
 
 
-def receive(board,port,timeout,mask,archive,limit,counter,*,check_bank=None):
+def receive(board,port,timeout,mask,archive,limit,counter,*,check_bank=None,progress=None):
     with contextlib.ExitStack() as stack:
-        with network_io():
+        with network_io("requesting bank"):
             sock=stack.enter_context(socket.create_connection((board,port),timeout))
             stream=stack.enter_context(sock.makefile("rb"))
             sock.sendall(f"NEXT {mask or 'ALL'}\n".encode())
@@ -190,25 +190,49 @@ def receive(board,port,timeout,mask,archive,limit,counter,*,check_bank=None):
         if line=="EMPTY": return None
         h=parse_header(line,mask or 7)
         if h["stride"]>limit: raise ValueError(f"file limit must fit one event ({h['stride']} bytes)")
+        bank = f"d{h['channel']} run={h['run']} seq={h['seq']}"
+        if progress:
+            progress(f"{bank} RX 0/{h['bytes']} bytes")
         received=time.time()
         with tempfile.TemporaryFile(dir=archive.path) as spool:
+            # In diagnostic mode account for short reads even if the peer stalls
+            # before filling the first 64 KiB block.
+            read = stream.read1 if progress else stream.read
             start=time.monotonic()
+            next_update = start
             crc=0
             left=h["bytes"]
             while left:
-                with network_io():
-                    block=stream.read(min(left,CHUNK))
-                    if not block: raise EOFError(f"{left} bytes missing")
+                try:
+                    block = read(min(left, CHUNK))
+                    if not block:
+                        raise EOFError("connection closed")
+                except KeyboardInterrupt:
+                    if progress:
+                        progress(f"RX interrupted at {h['bytes']-left}/{h['bytes']} bytes")
+                    raise
+                except (OSError, EOFError) as exc:
+                    raise NetworkError(f"{bank} RX {h['bytes']-left}/{h['bytes']} bytes: {exc}") from exc
                 left-=len(block)
                 spool.write(block)
                 crc=zlib.crc32(block,crc)
+                if progress and left and time.monotonic() >= next_update:
+                    progress(f"RX {h['bytes']-left}/{h['bytes']} bytes")
+                    next_update = time.monotonic() + 1
             elapsed=time.monotonic()-start
             if crc!=h["crc"]: raise ValueError("received bank CRC mismatch")
+            if progress:
+                checks = "headers and COUNTER" if counter else "headers"
+                progress(f"RX {h['bytes']}/{h['bytes']} bytes, CRC32 OK, verifying {checks}")
             verify(spool,h,counter)
             if check_bank is not None:
                 check_bank(h, spool)
+            if progress:
+                progress("Verification OK, committing archive and checking on-disk CRC32")
             state=archive.commit(spool,h,limit,received)
-        with network_io():
+        if progress:
+            progress(f"Bank {state}, sending ACK and waiting for OK")
+        with network_io(f"{bank} {state}, confirming release"):
             sock.sendall(f"ACK {h['run']} {h['seq']} {crc}\n".encode())
             if read_line(stream)!="OK": raise ValueError("bank release not confirmed")
     return h,state,elapsed
