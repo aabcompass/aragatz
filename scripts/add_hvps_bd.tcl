@@ -51,7 +51,7 @@ namespace eval ::aragatz_hvps::bd {
             set shift [dict get {K 10 M 20 G 30} [string toupper $unit]]
             return [expr {wide($count) << $shift}]
         }
-        if {![string is entier -strict $n]} { error "Unexpected address or range '$value'" }
+        if {![string is wideinteger -strict $n]} { error "Unexpected address or range '$value'" }
         return [expr {wide($n)}]
     }
 
