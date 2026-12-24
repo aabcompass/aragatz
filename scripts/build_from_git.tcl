@@ -62,6 +62,8 @@ set xdc_dir [file join $root constraints]
 
 if {[file isdirectory $xdc_dir]} {
     foreach f [glob -nocomplain -directory $xdc_dir *.xdc] {
+        # The base BD has no HVPS ports. Check for the modules after opening it.
+        if {[file tail $f] eq "hvps.xdc"} { continue }
         add_files -norecurse -fileset constrs_1 $f
     }
 }
@@ -79,6 +81,10 @@ if {[llength $bd] != 1} {
 }
 
 open_bd_design $bd
+if {[llength [get_bd_cells -quiet hv_hk_bd_0]] ||
+    [llength [get_bd_cells -quiet axi_cathode_ctrl_bd_0]]} {
+    source [file join $script_dir add_hvps_xdc.tcl]
+}
 
 # Apply the known-good Zynq-7000 PS preset (DDR, MIO, peripheral clocks).
 # The preset defines procs; 'source' alone does NOT apply its settings.

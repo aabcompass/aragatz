@@ -45,7 +45,31 @@ source scripts/add_hvps_bd.tcl
 - Выход `hv_hk_bd_0/intr_out` подключён напрямую к свободному `processing_system7_0/IRQ_F2P`. Если этого входа нет, проверьте настройки прерываний PS. Скрипт не меняет конфигурацию PS. В лабораторной сборке без модуля HV оставьте это прерывание замаскированным в PS.
 - На верхнем уровне появились 18 портов для девяти пар `GTU_HV`, `CLK_HV`, `DATA_HV`, `sck`, `mosi`, `cs_exp`, `cs_dac`, `miso` и `intr`. Суффиксы `_p_0` и `_n_0` совпадают со старым `system.xdc`. Буферы уже стоят в VHDL.
 
-После сохранения проверьте, что HDL wrapper содержит новые порты. Скрипт не меняет wrapper и XDC. До сборки bitstream сверьте назначения контактов и стандарты ввода-вывода с конкретной платой и [таблицей выводов старого проекта](https://github.com/aabcompass/hvps_ctrl/blob/5b5b3e88af85808bfeddc01f000f9f1241c35626/docs/legacy.md). После реализации проверьте DRC, timing и I/O. Для сборки ПО понадобятся согласованные bitstream, XSA и BSP.
+### Назначение выводов HVPS
+
+После сохранения BD проверьте, что верхний модуль `design_1_wrapper` содержит все 18 новых портов. При необходимости обновите HDL wrapper. Оставьте `design_1` открытым и выполните в Tcl Console из корня Aragatz
+
+```tcl
+source scripts/add_hvps_xdc.tcl
+```
+
+[Скрипт](../scripts/add_hvps_xdc.tcl) проверяет тип FPGA, имена и направления портов BD. Он подключает [hvps.xdc](../constraints/hvps.xdc) по ссылке в `constrs_1` только для реализации, как в [clkFromArt.xpr](https://github.com/aabcompass/zynq_board/blob/69e285ead136b5f7291b848f3621b2145060ad88/clkFromArt.xpr#L231-L258). Повторный запуск использует тот же файл. Скрипт не меняет BD и wrapper. При восстановлении проекта из Git `build_from_git.tcl` пропускает этот XDC для базовой схемы без модулей HVPS.
+
+Назначения для `xc7z035ffg676-2` перенесены из [system.xdc в hv_cath](https://github.com/aabcompass/zynq_board/blob/69e285ead136b5f7291b848f3621b2145060ad88/clkFromArt.srcs/constrs_1/new/system.xdc). Для каждой пары указан контакт P и стандарт `LVDS_25` на P и N. Направления приведены относительно Zynq.
+
+| Сигнал | Контакт P | Направление |
+|---|---|---|
+| `GTU_HV` | AB11 | Выход |
+| `CLK_HV` | AA13 | Выход |
+| `DATA_HV` | AB12 | Выход |
+| `sck` | Y12 | Выход |
+| `mosi` | Y10 | Выход |
+| `cs_exp` | AE10 | Выход |
+| `cs_dac` | W13 | Выход |
+| `miso` | AA15 | Вход |
+| `intr` | AC14 | Вход |
+
+Сверьте распиновку и питание банков с ревизией лабораторной платы. После реализации откройте Implemented Design и проверьте обе половины каждой пары в `report_io`, а также `report_drc` и `report_timing_summary`. Для сборки ПО понадобятся согласованные bitstream, XSA и BSP.
 
 ## Стенд без модуля HV, только Ethernet
 
