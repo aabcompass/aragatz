@@ -66,7 +66,8 @@ if {[file isdirectory $xdc_dir]} {
     }
 }
 
-update_compile_order -fileset sources_1
+# Add the HVPS sources and update compile order before resolving BD modules.
+source [file join $script_dir add_hvps_sources.tcl]
 
 # Reconstruct the existing Block Design.
 source [file join $script_dir create_bd.tcl]
@@ -131,6 +132,6 @@ update_compile_order -fileset sources_1
 puts "========================================"
 puts "Aragatz reconstructed from Git"
 puts "Project: $build_dir"
-puts "RTL files: [llength $rtl_sources]"
+puts "Camera RTL files: [llength $rtl_sources]"
 puts "Block Design: design_1"
 puts "========================================"

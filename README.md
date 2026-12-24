@@ -1,5 +1,7 @@
 # Aragatz FPGA Project
 
+[HVPS — подготовка Vivado, проверка по Ethernet и проект команд](docs/hvps.md)
+
 [Память DDR в Control 3.1 — адреса, очередь, STOP, восстановление и метки времени](docs/ddr.md)
 
 [Aragatz Control v3, кольцевые очереди DDR, выдача научных файлов по протоколу v2 и UDP](ps_sw/control/README.md)
