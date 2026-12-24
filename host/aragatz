@@ -337,6 +337,12 @@ clock=posix reports the last trigger time per channel as Unix seconds and
 GTUs since the start of that second. gtu_ns gives the GTU duration in ns.""")
     diag = command(groups, "diag", "Run and inspect hardware diagnostics.")
     tests = subcommands(diag)
+    hvps = command(tests, "hvps", "Read the two HVPS controllers without starting SPI.", """\
+The default request only reads registers. READY refers to the selected SPI
+engine, intr_level is active low. HVON and HVOK require external feedback.
+Use --axi only on the lab board with the matching HVPS bitstream.""")
+    hvps.add_argument("--axi", action="store_true",
+                      help="Test two scratch registers, then restore and verify both words.")
     hp0 = command(tests, "hp0", "Test DDR bank boundaries and address aliasing through HP0.", """\
 This test writes 19 patterns through Capture into the two halves of d1's pool.
 Stop the generator and all Capture channels and drain all banks first.
@@ -381,6 +387,8 @@ def execute(args):
         if op == "banks":
             return live
         return bank_toc(live, archive, args.channel, args.limit or 10)
+    if group=="diag" and op=="hvps":
+        return call(group,op,"axi") if args.axi else call(group,op)
     if group in ("time","diag") and op=="status": return call(group,op)
     base = [group,args.channel,op] if group=="capture" else [group,op]
     if op == "configure":

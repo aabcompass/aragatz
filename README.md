@@ -1,6 +1,6 @@
 # Aragatz FPGA Project
 
-[HVPS — подготовка Vivado, проверка по Ethernet и синтаксис будущих команд](docs/hvps.md)
+[HVPS — сборка Vivado и диагностика по Ethernet в Control 3.2](docs/hvps.md)
 
 [Память DDR в Control 3.1 — адреса, очередь, STOP, восстановление и метки времени](docs/ddr.md)
 

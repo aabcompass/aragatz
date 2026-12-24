@@ -11,6 +11,25 @@ from prepare_app import reserve
 
 FIRST = 0x10000000
 POOL = 0x10000000
+HVPS_WINDOWS = {"axi_cathode_ctrl_bd_0": 0x43C00000, "hv_hk_bd_0": 0x43C20000}
+
+
+def hvps_present(hw, modules, defs):
+    """Keep legacy camera-only builds. Never enable a partial or stale HVPS map."""
+    ranges = [r for r in hw.iter("MEMRANGE") if r.get("INSTANCE") in HVPS_WINDOWS]
+    if not ranges and not any(name in modules or "XPAR_" + name.upper() + "_BASEADDR" in defs
+                              for name in HVPS_WINDOWS):
+        return False
+    for name, base in HVPS_WINDOWS.items():
+        high = base + 0xffff
+        prefix = "XPAR_" + name.upper()
+        windows = {(int(r.get("BASEVALUE", "-1"), 0), int(r.get("HIGHVALUE", "-1"), 0))
+                   for r in ranges if r.get("INSTANCE") == name}
+        if (name not in modules or windows != {(base, high)}
+                or int(defs.get(prefix + "_BASEADDR", "-1"), 0) != base
+                or int(defs.get(prefix + "_HIGHADDR", "-1"), 0) != high):
+            raise ValueError(f"HVPS: expected {name} at {base:#010x}..{high:#010x} in both XSA and BSP")
+    return True
 
 
 def generate(hw, params, posix_gtu_ns=None):
@@ -18,8 +37,10 @@ def generate(hw, params, posix_gtu_ns=None):
     names = sorted(n for n in modules if n and re.fullmatch(r"camera_capture_bd_\d+", n))
     if not 1 <= len(names) <= 3 or names != [f"camera_capture_bd_{i}" for i in range(len(names))]:
         raise ValueError(f"expected consecutive camera_capture_bd_0..2 instances, found {names}")
-    defs = dict(re.findall(r"^#define\s+(XPAR_\w+)\s+(0[xX][\da-fA-F]+|[0-9]+)[uUlL]*\s*$", params, re.M))
+    defs = dict(re.findall(r"^[ \t]*#[ \t]*define[ \t]+(XPAR_\w+)[ \t]+\(?[ \t]*"
+                           r"(0[xX][\da-fA-F]+|[0-9]+)[uUlL]*[ \t]*\)?[ \t]*(?=$|/)", params, re.M))
     header, bases, lows, highs, ports = [], [], [], [], []
+    header.append(f"#define AR_HAVE_HVPS {int(hvps_present(hw, modules, defs))}")
     def check_regs(name):
         macro = "XPAR_" + name.upper() + "_BASEADDR"
         addresses = {int(r.get("BASEVALUE"), 0) for r in hw.iter("MEMRANGE")

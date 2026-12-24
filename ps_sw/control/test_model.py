@@ -32,7 +32,7 @@ class ModelTest(unittest.TestCase):
                 *(["-DARAGATZ_TEST_THREE"] if channels == 3 else []),
                 "-I", str(include), "-I", str(APP), "-I", str(APP/"tests"),
                 "-I", str(APP.parent/"baremetal/include"), str(APP/"tests/model.c"),
-                *(str(APP/name) for name in ("banks.c", "commands.c", "diag.c", "network.c", "debug.c")),
+                *(str(APP/name) for name in ("banks.c", "commands.c", "diag.c", "hvps.c", "network.c", "debug.c")),
                 "-Wl,--defsym,__aragatz_capture_base=0x10000000,"
                 f"--defsym,__aragatz_capture_limit={((1 + channels) << 28):#x}",
                 "-o", str(exe)], check=True)

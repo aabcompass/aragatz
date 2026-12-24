@@ -220,6 +220,9 @@ static const char *dispatch(unsigned n,char **a,char *out)
                                  c->capacity,i+1,rd(c,CAP_ERRORS)|c->fault);
         }
         if (devices) APPEND(" capture_ops=config,configure,start,stop,trigger,status,stats,clear-errors,clear-stats gen_ops=config,configure,start,stop,pause,resume,status,stats,clear-stats");
+#if AR_HAVE_HVPS
+        if (devices) APPEND(" hvps_diag=read,axi");
+#endif
         return NULL;
     }
     if (n>=3 && IS(a[0],"capture")) {
@@ -266,6 +269,11 @@ static const char *dispatch(unsigned n,char **a,char *out)
         return NULL;
     }
     if (n>=3 && IS(a[0],"debug") && IS(a[1],"udp")) return log_control(n-2,a+2,out);
+    if (n>=2 && IS(a[0],"diag") && IS(a[1],"hvps")) {
+        if (n==2) return diag_hvps(0,out);
+        if (n==3 && IS(a[2],"axi")) return diag_hvps(1,out);
+        return "SYNTAX";
+    }
     if (n==3 && IS(a[0],"diag") && IS(a[1],"hp0")) {
         struct channel *c=channel(a[2]); return c ? diag_start(c) : "NO_DEVICE";
     }

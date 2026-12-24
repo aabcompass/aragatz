@@ -66,7 +66,28 @@ void Xil_DCacheFlushRange(INTPTR addr, uint32_t n)
     }
 }
 void Xil_DCacheInvalidateRange(INTPTR addr,uint32_t n){assert(addr>=FIRST_POOL&&n%128==0);invalidates++;}
+#if AR_HAVE_HVPS
+static uint32_t cath_scratch, hk_scratch;
+static unsigned hv_reads, hv_writes, fail_write;
+#endif
 uint32_t Xil_In32(UINTPTR a) {
+#if AR_HAVE_HVPS
+    /* Reject every undeclared offset and exercise the masks on status bits. */
+    if (a >= 0x43c00000 && a < 0x43c30000) {
+        ++hv_reads;
+        switch (a) {
+        case 0x43c00004: return 0xfffffffeU;
+        case 0x43c00018: return 0xffffffe3U;
+        case 0x43c00030: return 0xffff0123U;
+        case 0x43c0003c: return cath_scratch;
+        case 0x43c20004: return 0xffffffffU;
+        case 0x43c20008: return 0xfffffffeU;
+        case 0x43c2000c: return 0xfffffffeU;
+        case 0x43c2007c: return hk_scratch;
+        default: abort();
+        }
+    }
+#endif
     for (unsigned i=0; i<channel_count; i++)
         if (a>=capture_bases[i] && a<capture_bases[i]+256)
             return registers[i][(a-capture_bases[i])/4];
@@ -94,6 +115,16 @@ static void capture_event(unsigned channel, unsigned index) {
 }
 static void event(unsigned index) { capture_event(0, index); }
 void Xil_Out32(UINTPTR a,uint32_t value) {
+#if AR_HAVE_HVPS
+    if (a >= 0x43c00000 && a < 0x43c30000) {
+        assert(a == 0x43c0003c || a == 0x43c2007c);
+        ++hv_writes;
+        if (hv_writes == fail_write) return;
+        if (a == 0x43c0003c) cath_scratch = value;
+        else hk_scratch = value;
+        return;
+    }
+#endif
     if (a>=GEN_BASE && a<GEN_BASE+256) {
         if(a!=GEN_BASE) genr[(a-GEN_BASE)/4]=value;
         else if(value==GEN_CMD_START) { GREG(GEN_STATUS)=1; if(diag_busy()) event(0); }
@@ -134,6 +165,38 @@ u16_t tcp_sndbuf(struct tcp_pcb*p){(void)p;return 2048;}
 static void cmd(const char *s,const char *prefix){
     char input[512],out[RESPONSE_SIZE];strcpy(input,s);command(input,out);
     if(strncmp(out,prefix,strlen(prefix))){fprintf(stderr,"%s => %s\n",s,out);abort();}
+}
+static void check_hvps(void) {
+#if AR_HAVE_HVPS
+    cmd("devices","OK ");
+    cmd("diag hvps spi","ERR SYNTAX");
+    cmd("diag hvps axi extra","ERR SYNTAX");
+    cmd("reg write hvps START 1","ERR NO_DEVICE");
+    assert(!hv_reads && !hv_writes);
+    cmd("diag hvps","OK cath_base=0x43c00000 hk_base=0x43c20000 ready=1 spi_target=dac"
+        " intr_level=0 adcv=0 gtu_width=3 divider=291 hvon=unknown hvok=unknown");
+    assert(hv_reads==6 && !hv_writes);
+    cath_scratch = 0x12345678;
+    hk_scratch = 0xdeadbeef;
+    char line[]="diag hvps axi", out[RESPONSE_SIZE];
+    command(line,out);
+    assert(strstr(out," axi=pass restored=1") && hv_writes==6);
+    assert(cath_scratch==0x12345678 && hk_scratch==0xdeadbeef);
+    for (fail_write=1;fail_write<=6;fail_write++) {
+        hv_reads=hv_writes=0;
+        cmd("diag hvps axi",fail_write<=4 ? "ERR HVPS_AXIL_READBACK" : "ERR HVPS_RESTORE");
+        assert(hv_writes==(fail_write<=2 ? 4U : 6U) && hv_reads==hv_writes+2);
+        if (fail_write!=5) assert(cath_scratch==0x12345678);
+        if (fail_write!=6) assert(hk_scratch==0xdeadbeef);
+        cath_scratch=0x12345678;
+        hk_scratch=0xdeadbeef;
+    }
+    fail_write=0;
+    puts("PASS: HVPS read masks, scratch test, readback and restore failures");
+#else
+    cmd("diag hvps","ERR HVPS_UNAVAILABLE");
+    cmd("diag hvps axi","ERR HVPS_UNAVAILABLE");
+#endif
 }
 static void check_udp(void) {
     cmd("debug udp on","ERR NO_DESTINATION");
@@ -392,14 +455,18 @@ int main(void){
     GREG(GEN_VERSION)=ARAGATZ_IP_VERSION;
     for (unsigned i=0; i<channel_count; i++) registers[i][CAP_VERSION/4]=ARAGATZ_IP_VERSION;
     assert(!start_application());
+    check_hvps();
     if (channel_count==3) {
         check_three_channels();
         return 0;
     }
     check_udp();
-    cmd("info","OK board=1 protocol=2 firmware=control-3.1 channels=1");
+    cmd("info","OK board=1 protocol=2 firmware=control-3.2 channels=1");
     cmd("capture 2 start x","ERR NO_DEVICE");
-    cmd("diag hp0 1","OK");cmd("gen start","ERR BUSY"); for(int i=0;i<200;i++)transfer_data(); cmd("diag status","OK state=pass");
+    cmd("diag hp0 1","OK");cmd("gen start","ERR BUSY");
+    cmd("diag hvps axi","ERR BUSY");
+    for(int i=0;i<200;i++)transfer_data();
+    cmd("diag status","OK state=pass");
     alias=1;cmd("diag hp0 1","OK");for(int i=0;i<200;i++) transfer_data();cmd("diag status","OK state=failed");
     assert(channels[0].fault); alias=0;cmd("capture 1 clear-errors","OK");
     cmd("capture 1 configure N_FRAGMENTS 2 N_FRAMES 1","ERR RANGE");

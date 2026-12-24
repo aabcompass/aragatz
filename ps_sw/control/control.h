@@ -5,7 +5,7 @@
 #include "xtime_l.h"
 #include <stddef.h>
 
-#define CONTROL_VERSION "3.1"
+#define CONTROL_VERSION "3.2"
 #define POOL_SIZE 0x10000000U
 #define MAX_BANK_BYTES (POOL_SIZE / 2U)
 /* The smallest legal bank consists of a single two-frame event. */
@@ -74,6 +74,7 @@ int diag_busy(void);
 void diag_service(void);
 const char *diag_start(struct channel *c);
 void diag_status(char *out);
+const char *diag_hvps(int test_axi, char *out);
 const char *log_control(unsigned argc, char **args, char *out);
 void log_printf(const char *format, ...) __attribute__((format(printf, 1, 2)));
 void log_service(void);

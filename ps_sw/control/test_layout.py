@@ -19,6 +19,31 @@ def fixture(n):
     return hw,params
 
 class LayoutTest(unittest.TestCase):
+    def test_hvps_layout(self):
+        hw, params = fixture(1)
+        self.assertIn("#define AR_HAVE_HVPS 0", generate(hw,params)[0])
+        for name, base in (("axi_cathode_ctrl_bd_0", 0x43c00000), ("hv_hk_bd_0", 0x43c20000)):
+            ET.SubElement(hw,"MODULE",INSTANCE=name)
+            region = ET.SubElement(hw,"MEMRANGE",INSTANCE=name,BASEVALUE=hex(base),
+                                   HIGHVALUE=hex(base+65535))
+            params += f"#define XPAR_{name.upper()}_BASEADDR {base:#x}U\n"
+            params += f"#define XPAR_{name.upper()}_HIGHADDR {base+65535:#x}U\n"
+            if name.startswith("axi_"):
+                with self.assertRaisesRegex(ValueError, "HVPS"):
+                    generate(hw,params)
+        self.assertIn("#define AR_HAVE_HVPS 1",generate(hw,params)[0])
+        for old, new in (("0x43c00000","0x43c10000"), ("0x43c2ffff","0x43c2007f"),
+                         ("HV_HK_BD_0_BASEADDR","OLD_BASEADDR")):
+            with self.assertRaisesRegex(ValueError, "HVPS"):
+                generate(hw, params.replace(old,new))
+        old_hw, old_params = fixture(1)
+        for design, bsp in ((old_hw,params), (hw,old_params)):
+            with self.assertRaisesRegex(ValueError, "HVPS"):
+                generate(design,bsp)
+        region.set("BASEVALUE","0x43c30000")
+        with self.assertRaisesRegex(ValueError, "HVPS"):
+            generate(hw,params.replace("0x43c20000","0x43c30000"))
+
     def test_layout(self):
         for n in (1,2,3):
             hw,params=fixture(n)
