@@ -63,13 +63,20 @@ def message(ip, proto, payload, source=PC):
     return b"\x08\0" + h[:10] + struct.pack("!H", check(h)) + h[12:] + payload
 
 
+def request(ip, payload, source=PC, port=51112, checked=True):
+    length = 8 + len(payload)
+    d = struct.pack("!HHHH", port, ps_diag.PORT, length, 0) + payload
+    c = check(source + ip + struct.pack("!HH", 17, length) + d)
+    return message(ip, 17, d[:6] + struct.pack("!H", (c or 65535) if checked else 0) + d[8:], source)
+
+
 def datagram(ip, query=b"PS?1", source=PC):
-    d = struct.pack("!HHHH", 51112, ps_diag.PORT, 16, 0) + query + TOKEN
-    c = check(source + ip + b"\0\x11\0\x10" + d)
-    return message(ip, 17, d[:6] + struct.pack("!H", c) + d[8:], source)
+    return request(ip, query + TOKEN, source)
 
 
 class Boot:
+    expected_frames = 22
+
     def __init__(self, contents, ip, fat32, reset, sd_on, sdhc=True, fail_sd=False):
         self.fail_sd = fail_sd
         self.ip = socket.inet_aton("192.168.7." + str(ip))
@@ -99,8 +106,7 @@ class Boot:
         a.mem_map(0x100000, 0x100000)
         a.hook_add(u.UC_HOOK_MEM_READ | u.UC_HOOK_MEM_WRITE, self.alignment, begin=0x100000, end=0x1FFFFF)
         a.mem_map(0xF8F02000, 4096, u.UC_PROT_READ)
-        a.mmio_map(PS, 0xC000, self.read_ps, None, None, None)
-        a.hook_add(u.UC_HOOK_MEM_WRITE, self.forbidden, begin=PS, end=PS + 0xBFFF)
+        a.mmio_map(PS, 0xC000, self.read_ps, None, self.write_ps, None)
         a.mmio_map(SD, 4096, self.read_sd, None, self.write_sd, None)
         a.mmio_map(GEM, 4096, self.read_gem, None, self.write_gem, None)
         with (ROOT / "build/ps_diag/lwip_proj.elf").open("rb") as f:
@@ -112,12 +118,16 @@ class Boot:
                     if seg["p_filesz"]:
                         a.mem_write(seg["p_paddr"], seg.data())
         a.emu_start(0x100000, 0, count=8000000)
-        assert len(self.frames) == 22, (len(self.frames), hex(a.reg_read(arm.UC_ARM_REG_PC)), self.cmds)
+        assert len(self.frames) == self.expected_frames, (
+            len(self.frames),
+            hex(a.reg_read(arm.UC_ARM_REG_PC)),
+            self.cmds,
+        )
 
     def alignment(self, a, access, addr, size, value, data):
         assert addr % min(size, 4) == 0, (hex(a.reg_read(arm.UC_ARM_REG_PC)), hex(addr), size)
 
-    def forbidden(self, *args):
+    def write_ps(self, *args):
         raise AssertionError("PS configuration write")
 
     def read_ps(self, a, off, size, data):
@@ -164,6 +174,9 @@ class Boot:
         return 0 if off == 0x20 else self.gem.get(off, 0)
 
     def write_gem(self, a, off, size, v, data):
+        if off == 0x14:
+            self.gem[off] = self.gem.get(off, 0) & ~v
+            return
         self.gem[off] = v
         if off or not v & 512:
             return
@@ -174,6 +187,9 @@ class Boot:
         self.frames.append(bytes(a.mem_read(addr, flags & 0x3FFF)))
         a.mem_write(desc + 4, struct.pack("<I", flags | 0x80000000))
         self.txi = 0 if flags & 0x40000000 else self.txi + 1
+        self.on_frame(a)
+
+    def on_frame(self, a):
         if len(self.frames) == 1:
             self.inject(b"\x08\x06\0\1\x08\0\x06\x04\0\1" + PC_MAC + PC + bytes(6) + self.ip, True)
         elif len(self.frames) == 2:
@@ -189,18 +205,130 @@ class Boot:
                 self.inject(datagram(self.ip)[:19])
             self.inject(datagram(self.ip))
 
-    def inject(self, p, broadcast=False):
+    def inject(self, p, broadcast=False, peer=PC_MAC):
         a = self.cpu
         desc = self.gem[0x18] + 8 * self.rxi
         (addr,) = struct.unpack("<I", a.mem_read(desc, 4))
         assert not addr & 1
-        frame = (b"\xff" * 6 if broadcast else self.mac) + PC_MAC + p
+        frame = (b"\xff" * 6 if broadcast else self.mac) + peer + p
         a.mem_write(addr & ~3, frame)
         a.mem_write(desc, struct.pack("<II", addr | 1, 0xC000 | len(frame)))
         self.rxi = 0 if addr & 2 else self.rxi + 1
 
 
+class ResetBoot(Boot):
+    """Deliver malformed traffic and a valid handshake to the ARM image."""
+
+    def __init__(self, mode="normal"):
+        self.mode = mode
+        self.expected_frames = 2 if mode == "locked" else 4
+        self.writes = []
+        self.status_reads = 0
+        self.stopped = False
+        super().__init__(b"ipaddr=192.168.7.10", 10, True, 0, True)
+        assert self.stopped
+
+    def read_gem(self, a, off, size, data):
+        if off == 0x14 and len(self.frames) == 4:
+            self.status_reads += 1
+            if self.mode == "tx_error":
+                return 0x100
+            return 0 if self.status_reads == 1 else 0x20
+        return super().read_gem(a, off, size, data)
+
+    def write_gem(self, a, off, size, v, data):
+        super().write_gem(a, off, size, v, data)
+        if off == 0 and v == 0x1C and len(self.frames) == 4:
+            self.stopped = True  # GEM restarted after a failure
+            a.emu_stop()
+
+    def write_ps(self, a, off, size, v, data):
+        assert self.status_reads >= 2 and self.gem[0] == 0 and size == 4
+        self.writes.append((off, v))
+        if off == 0x200 and self.mode == "normal":
+            self.stopped = True
+            a.emu_stop()
+
+    def on_frame(self, a):
+        frame = self.frames[-1]
+        if len(self.frames) == 1:
+            self.regs[0] = int(self.mode == "locked")
+            self.regs[0xC] = 1
+            self.inject(request(self.ip, b"RST1" + bytes(12)))
+            self.inject(request(self.ip, b"ARM1" + TOKEN * 2))
+            return
+        n = struct.unpack_from("!H", frame, 38)[0]
+        assert (
+            check(frame[14:34])
+            == check(frame[26:34] + b"\0\x11" + frame[38:40] + frame[34 : 34 + n])
+            == 0
+        )
+        data = frame[42 : 34 + n]
+        if self.mode == "locked":
+            assert data == b"LCK1" + TOKEN * 2
+            self.stopped = True
+            a.emu_stop()
+        elif len(self.frames) == 2:
+            assert len(data) == 16 and data[:12] == b"RDY1" + TOKEN * 2
+            self.ticket = data[4:]
+            confirm = b"RST1" + self.ticket
+            self.inject(request(self.ip, confirm, source=PC[:3] + b"\x03"))
+            self.inject(request(self.ip, confirm, port=51113))
+            self.inject(request(self.ip, confirm), peer=PC_MAC[:5] + b"\x09")
+            self.inject(request(self.ip, confirm), broadcast=True)
+            self.inject(request(self.ip, confirm, checked=False))
+            self.inject(request(self.ip, confirm[:-1]))
+            self.inject(request(self.ip, confirm[:-1] + bytes([confirm[-1] ^ 1])))
+            self.inject(datagram(self.ip))
+        elif len(self.frames) == 3:
+            assert data[:8] == b"PS01" + TOKEN
+            self.gem[0x14] = 0x20  # stale TX complete
+            self.inject(request(self.ip, b"RST1" + self.ticket))
+        else:
+            assert self.gem[0x14] == 0 and data == b"ACK1" + self.ticket
+
+
 class Diagnostic(unittest.TestCase):
+    def test_confirmed_reset(self):
+        boot = ResetBoot()
+        self.assertEqual(boot.writes, [(8, 0xDF0D), (0x200, 1)])
+        with patch.object(socket, "socket") as factory, patch.object(
+            ps_diag.secrets, "token_bytes", return_value=TOKEN * 2
+        ):
+            sock = factory.return_value.__enter__.return_value
+            sock.recv.side_effect = [boot.frames[i][42:58] for i in (1, 3)]
+            with patch.object(sys, "argv", ["ps_diag.py", "reboot"]), redirect_stdout(StringIO()):
+                ps_diag.main()
+            sock.bind.assert_called_once_with(("192.168.7.2", 0))
+            sock.connect.assert_called_once_with(("192.168.7.10", 5004))
+            self.assertEqual(
+                [x.args[0] for x in sock.send.call_args_list],
+                [b"ARM1" + TOKEN * 2, b"RST1" + boot.ticket],
+            )
+
+    def test_reset_failures(self):
+        self.assertEqual(ResetBoot("locked").writes, [])
+        self.assertEqual(ResetBoot("tx_error").writes, [])
+        self.assertEqual(ResetBoot("ignored").writes, [(8, 0xDF0D), (0x200, 1), (4, 0x767B)])
+
+    def test_reboot_no_retry(self):
+        ready = b"RDY1" + TOKEN * 3
+        for replies in (
+            [b"LCK1" + TOKEN * 2],
+            [b"RDY1" + bytes(12)],
+            [socket.timeout()],
+            [ready, socket.timeout()],
+            [ready, b"ACK1" + bytes(12)],
+        ):
+            with patch.object(socket, "socket") as factory, patch.object(
+                ps_diag.secrets, "token_bytes", return_value=TOKEN * 2
+            ):
+                sock = factory.return_value.__enter__.return_value
+                sock.recv.side_effect = replies
+                with self.assertRaises((ValueError, RuntimeError, TimeoutError)):
+                    ps_diag.reboot("192.168.7.10", 3)
+                self.assertEqual(sock.send.call_count, len(replies))
+
     def run_image(self, contents, ip=10, fat32=True, reset=0, sd_on=True, sdhc=True):
         boot = Boot(contents, ip, fat32, reset, sd_on, sdhc)
         arp, reply, ping, *frames = boot.frames

@@ -1,5 +1,5 @@
 /* Minimal request/response transport on the instrument's local Ethernet.
- * ARP, ICMP echo and one fixed UDP query. No IP fragments or routing. */
+ * ARP, ICMP echo, PS snapshot and confirmed reboot. No fragments or routing. */
 #include "diag.h"
 #define IP 14
 #define UDP (IP + 20)
@@ -66,8 +66,51 @@ unsigned announce(const struct snapshot *s, const uint8_t mac[6], uint8_t *t)
     return 42;
 }
 
+static int equal(const uint8_t *a, const uint8_t *b, unsigned n)
+{
+    for (unsigned i = 0; i < n; ++i)
+        if (a[i] != b[i])
+            return 0;
+    return 1;
+}
+
+/* Bind confirmation to this exchange and this PC. Not authentication. */
+static unsigned reboot_request(const uint8_t mac[6], const uint8_t *r, unsigned bytes, uint8_t *t,
+                               struct reboot_gate *gate, int *reboot)
+{
+    const uint8_t *data = r + DATA;
+    unsigned port = get(r + UDP);
+    if (!port || !get(r + UDP + 6) || !equal(r, mac, 6))
+        return 0;
+    if (bytes == 12 && equal(data, (const uint8_t *)"ARM1", 4)) {
+        gate->remaining = 0;
+        if (SLCR(0) & 1) { /* SCL.LOCK also protects PSS_RST_CTRL until POR. */
+            copy(t, (const uint8_t *)"LCK1", 4);
+            copy(t + 4, data + 4, 8);
+            return 12;
+        }
+        gate->port = port;
+        copy(gate->peer, r + 6, 6);
+        copy(gate->ticket, data + 4, 8);
+        put(gate->ticket + 8, gate->poll >> 16);
+        put(gate->ticket + 10, gate->poll);
+        gate->remaining = 16000000;
+        copy(t, (const uint8_t *)"RDY1", 4);
+    } else if (bytes == 16 && equal(data, (const uint8_t *)"RST1", 4) && gate->remaining &&
+               port == gate->port && equal(r + 6, gate->peer, 6) &&
+               equal(data + 4, gate->ticket, 12)) {
+        gate->remaining = 0;
+        copy(t, (const uint8_t *)"ACK1", 4);
+        *reboot = 1;
+    } else {
+        return 0;
+    }
+    copy(t + 4, gate->ticket, 12);
+    return 16;
+}
+
 unsigned respond(const struct snapshot *s, const uint8_t mac[6], const uint8_t *r, unsigned n,
-                 uint8_t *t)
+                 uint8_t *t, struct reboot_gate *gate, int *reboot)
 {
     if (n < 42 || n > FRAME || (r[6] & 1))
         return 0;
@@ -101,15 +144,21 @@ unsigned respond(const struct snapshot *s, const uint8_t mac[6], const uint8_t *
         put(t + UDP, 0);
         put(t + UDP + 2, 0);
         put(t + UDP + 2, checksum(t + UDP, len - 20, 0));
-    } else if (r[IP + 9] == 17 && match(r + IP + 12, 2) && len == 36 && get(r + UDP + 2) == PORT &&
-               get(r + UDP + 4) == 16 && (!get(r + UDP + 6) || !udp_sum(r, 16)) &&
-               get(r + DATA) == 0x5053 && get(r + DATA + 2) == 0x3f31) {
-        unsigned bytes = offsetof(struct snapshot, words) + 4 * s->count;
-        _Static_assert(DATA + 8 + sizeof(struct snapshot) <= 1514, "avoid fragmentation");
-        copy(t + DATA, r + DATA, 8);
-        t[DATA + 2] = '0'; /* PS?1 -> PS01 */
-        copy(t + DATA + 8, (const uint8_t *)s, bytes);
-        len = 36 + bytes;
+    } else if (r[IP + 9] == 17 && match(r + IP + 12, 2) && get(r + UDP + 2) == PORT &&
+               get(r + UDP + 4) == len - 20 && (!get(r + UDP + 6) || !udp_sum(r, len - 20))) {
+        if (len == 36 && equal(r + DATA, (const uint8_t *)"PS?1", 4)) {
+            unsigned bytes = offsetof(struct snapshot, words) + 4 * s->count;
+            _Static_assert(DATA + 8 + sizeof(struct snapshot) <= 1514, "avoid fragmentation");
+            copy(t + DATA, r + DATA, 8);
+            t[DATA + 2] = '0'; /* PS?1 -> PS01 */
+            copy(t + DATA + 8, (const uint8_t *)s, bytes);
+            len = 36 + bytes;
+        } else {
+            unsigned bytes = reboot_request(mac, r, len - 28, t + DATA, gate, reboot);
+            if (!bytes)
+                return 0;
+            len = 28 + bytes;
+        }
         put(t + UDP, PORT);
         put(t + UDP + 2, get(r + UDP));
         put(t + UDP + 4, len - 20);

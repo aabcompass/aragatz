@@ -29,11 +29,18 @@ struct snapshot {
     uint32_t count, words[MAX_WORDS];
 };
 
+/* One outstanding request. No timer or clock reconfiguration for expiry. */
+struct reboot_gate {
+    uint32_t poll, remaining;
+    unsigned port;
+    uint8_t peer[6], ticket[12];
+};
+
 void capture(struct snapshot *s, uint32_t sctlr);
 int read_config(uint8_t *host, int (*read_sector)(uint32_t, uint8_t *));
 int sd_config(uint8_t *host, uint32_t *err);
 void identity(struct snapshot *s, uint8_t mac[6]);
 unsigned respond(const struct snapshot *s, const uint8_t mac[6], const uint8_t *rx, unsigned n,
-                 uint8_t *tx);
+                 uint8_t *tx, struct reboot_gate *gate, int *reboot);
 unsigned announce(const struct snapshot *s, const uint8_t mac[6], uint8_t *tx);
 #endif

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read the PS snapshot, using only the Python standard library."""
+"""Read a PS snapshot or reboot the diagnostic firmware over UDP."""
 
 import argparse
 import datetime
@@ -255,20 +255,62 @@ def receive(target, seconds, osc):
     raise TimeoutError(f"no PS01 reply from {target}:{PORT} to {PC}")
 
 
+def reboot(target, seconds):
+    """Only confirm on the same socket, never resend after a possibly lost ACK."""
+    nonce = secrets.token_bytes(8)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.bind((PC, 0))
+        sock.connect((target, PORT))
+        sock.settimeout(seconds)
+        sock.send(b"ARM1" + nonce)
+        try:
+            ready = sock.recv(2048)
+        except socket.timeout as exc:
+            raise TimeoutError("No reboot handshake. Check the IP and diagnostic ELF version.") from exc
+        if ready == b"LCK1" + nonce:
+            raise ValueError("Software reset is locked (SCL). External reset required.")
+        if len(ready) != 16 or ready[:12] != b"RDY1" + nonce:
+            raise ValueError("Invalid reboot handshake. Reset not requested.")
+        ticket = ready[4:]
+        sock.send(b"RST1" + ticket)
+        try:
+            if sock.recv(2048) == b"ACK1" + ticket:
+                return
+        except OSError:
+            pass
+        raise RuntimeError("Reboot unconfirmed. Check TFTP logs before retrying.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "command",
+        nargs="?",
+        choices=("snapshot", "reboot"),
+        default="snapshot",
+        help="Default: snapshot. Restore the desired ELF on TFTP before reboot.",
+    )
     parser.add_argument("--ip", default="192.168.7.10")
-    parser.add_argument("--timeout", type=float, default=30)
+    parser.add_argument("--timeout", type=float, help="Seconds (snapshot 30, reboot 3 per reply)")
     parser.add_argument("--ps-mhz", type=float, default=100 / 3)
-    parser.add_argument("--out", type=Path, default=Path("ps_snapshot.json"))
+    parser.add_argument("--out", type=Path, help="Snapshot path (default ps_snapshot.json)")
     parser.add_argument("--raw", action="store_true", help="also print the register table")
     args = parser.parse_args()
+    if args.timeout is None:
+        args.timeout = 3 if args.command == "reboot" else 30
     if not (0 < args.timeout <= 3600 and 0 < args.ps_mhz < 100):
         parser.error("check --timeout and --ps-mhz")
     try:
+        if args.command == "reboot":
+            if args.raw or args.out is not None:
+                parser.error("--raw and --out are only for snapshots")
+            reboot(args.ip, args.timeout)
+            print(f"{args.ip} accepted reboot. Verify the next boot in the TFTP log.")
+            return
+        args.out = args.out or Path("ps_snapshot.json")
         snap = receive(args.ip, args.timeout, args.ps_mhz)
         args.out.write_text(json.dumps(snap, indent=2) + "\n", encoding="utf-8")
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RuntimeError) as exc:
         sys.exit(f"ps_diag: {exc}")
     print(snap["ip"], snap["mac"], snap["address_source"], "SD", snap["sd_error"])
     print("Configured MHz (PS_CLK assumed, FCLK routing not inferred)")
