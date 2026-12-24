@@ -4,3 +4,6 @@
 [submodule "ip_repo/camera_test_gen"]
 	path = ip_repo/camera_test_gen
 	url = git@github.com:aabcompass/camera_test_gen.git
+[submodule "ip_repo/hvps_ctrl"]
+	path = ip_repo/hvps_ctrl
+	url = git@github.com:aabcompass/hvps_ctrl.git
