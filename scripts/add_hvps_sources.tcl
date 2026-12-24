@@ -1,4 +1,4 @@
-# Source in an open Vivado project. The two modules are placed in the BD by hand.
+# Load the sources in an open project. Run add_hvps_bd.tcl separately to edit the BD.
 if {![llength [get_projects -quiet]]} {
     error "Open the Aragatz Vivado project before adding HVPS sources"
 }
