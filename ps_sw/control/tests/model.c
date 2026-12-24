@@ -70,11 +70,44 @@ void Xil_DCacheInvalidateRange(INTPTR addr,uint32_t n){assert(addr>=FIRST_POOL&&
 static uint32_t cath_scratch, hk_scratch;
 static unsigned hv_reads, hv_writes, fail_write;
 #endif
+#if ARAGATZ_HVPS_LAB
+/* Hardware starts on the falling edge. The first READY sample still reads 1.
+ * The two engines take different numbers of simulated microseconds. */
+static uint32_t hk[8] = {0, 0, 0xfffffffeU, 0, 0x1234, 0, 0x56, 0x78};
+static unsigned started, remaining, skip_frame, stuck_frame, bad_setup, bad_restore;
+static uint32_t spi_read(unsigned offset) {
+    if (offset==4) {
+        unsigned delay = (hk[2]&1) ? 8 : 24;
+        if (remaining && started==stuck_frame) return 0xfffffffeU;
+        if (remaining) return 0xfffffffeU | (remaining-- == delay);
+        return 0xffffffffU;
+    }
+    return hk[offset/4];
+}
+static void spi_write(unsigned offset, uint32_t value) {
+    assert(!remaining);
+    assert(offset==0 || offset==8 || offset==16 || offset==24 || offset==28);
+    if (offset==0 && (value&1)) {
+        assert(!hk[0] && (hk[2]&1)==(started==0));
+        assert(hk[4]==(started ? 0U : 0x410000U) && !hk[6] && !hk[7]);
+    } else if (offset==0) {
+        assert(hk[0]==1 && !value);
+        ++started;
+        if (started!=skip_frame) remaining = (hk[2]&1) ? 8 : 24;
+    }
+    if (bad_restore && offset==24 && value==0x56) return;
+    if (bad_setup && offset==16 && value==0x410000U) return;
+    hk[offset/4]=value;
+}
+#endif
 uint32_t Xil_In32(UINTPTR a) {
 #if AR_HAVE_HVPS
     /* Reject every undeclared offset and exercise the masks on status bits. */
     if (a >= 0x43c00000 && a < 0x43c30000) {
         ++hv_reads;
+#if ARAGATZ_HVPS_LAB
+        if (a>=0x43c20000 && a<0x43c20020) return spi_read(a-0x43c20000);
+#endif
         switch (a) {
         case 0x43c00004: return 0xfffffffeU;
         case 0x43c00018: return 0xffffffe3U;
@@ -117,6 +150,13 @@ static void event(unsigned index) { capture_event(0, index); }
 void Xil_Out32(UINTPTR a,uint32_t value) {
 #if AR_HAVE_HVPS
     if (a >= 0x43c00000 && a < 0x43c30000) {
+#if ARAGATZ_HVPS_LAB
+        if (a>=0x43c20000 && a<0x43c20020) {
+            ++hv_writes;
+            spi_write(a-0x43c20000,value);
+            return;
+        }
+#endif
         assert(a == 0x43c0003c || a == 0x43c2007c);
         ++hv_writes;
         if (hv_writes == fail_write) return;
@@ -167,9 +207,12 @@ static void cmd(const char *s,const char *prefix){
     if(strncmp(out,prefix,strlen(prefix))){fprintf(stderr,"%s => %s\n",s,out);abort();}
 }
 static void check_hvps(void) {
+#if !ARAGATZ_HVPS_LAB
+    cmd("diag hvps spi","ERR HVPS_LAB_ONLY");
+#endif
 #if AR_HAVE_HVPS
     cmd("devices","OK ");
-    cmd("diag hvps spi","ERR SYNTAX");
+    cmd("diag hvps spi extra","ERR SYNTAX");
     cmd("diag hvps axi extra","ERR SYNTAX");
     cmd("reg write hvps START 1","ERR NO_DEVICE");
     assert(!hv_reads && !hv_writes);
@@ -198,6 +241,43 @@ static void check_hvps(void) {
     cmd("diag hvps axi","ERR HVPS_UNAVAILABLE");
 #endif
 }
+#if ARAGATZ_HVPS_LAB
+static void check_spi(const char *fault) {
+    const char *test="diag hvps spi";
+    uint32_t original[8];
+    memcpy(original,hk,sizeof hk);
+    hv_writes=0;
+    GREG(GEN_STATUS)=1; cmd(test,"ERR BUSY"); GREG(GEN_STATUS)=0;
+    channels[0].used=1; cmd(test,"ERR BUSY"); channels[0].used=0;
+    channels[0].enabled=1; cmd(test,"ERR BUSY"); channels[0].enabled=0;
+    hk[0]=1; cmd(test,"ERR HVPS_SPI_BUSY"); hk[0]=0;
+    remaining=3; cmd(test,"ERR HVPS_SPI_BUSY"); remaining=0;
+    assert(!hv_writes && !started);
+    bad_setup=1; cmd(test,"ERR HVPS_SPI_SETUP"); bad_setup=0;
+    assert(!started && !memcmp(original,hk,sizeof hk));
+    cmd(test,"OK spi=pass exp_ready=1-0-1 exp_us=9 dac_ready=1-0-1 dac_us=25 restored=1");
+    assert(started==2 && !memcmp(original,hk,sizeof hk));
+    for (skip_frame=1; skip_frame<=2; skip_frame++) {
+        started=0;
+        cmd(test,skip_frame==1 ? "ERR HVPS_EXP_UNCONFIRMED" : "ERR HVPS_DAC_UNCONFIRMED");
+        assert(started==skip_frame && !memcmp(original,hk,sizeof hk));
+    }
+    skip_frame=started=0;
+    if (!strcmp(fault,"restore")) {
+        bad_restore=1;
+        cmd(test,"ERR HVPS_SPI_RESTORE");
+        assert(started==2 && hk[6]!=original[6]);
+    } else {
+        stuck_frame=!strcmp(fault,"exp") ? 1 : 2;
+        cmd(test,stuck_frame==1 ? "ERR HVPS_EXP_TIMEOUT" : "ERR HVPS_DAC_TIMEOUT");
+        assert(remaining && started==stuck_frame && !hk[0]);
+    }
+    unsigned writes=hv_writes;
+    cmd(test,"ERR HVPS_SPI_LOCKED");
+    assert(hv_writes==writes);
+    printf("PASS: SPI both frames, READY, unconfirmed, %s fault and lockout\n",fault);
+}
+#endif
 static void check_udp(void) {
     cmd("debug udp on","ERR NO_DESTINATION");
     cmd("debug udp test","ERR UDP_DISABLED");
@@ -449,19 +529,28 @@ static void check_three_channels(void)
     puts("PASS: three Capture queues, independent STOP and round-robin ACK");
 }
 
-int main(void){
+int main(int argc, char **argv){
     void *start=mmap((void*)(UINTPTR)FIRST_POOL,channel_count*POOL_SIZE,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED_NOREPLACE,-1,0);
     assert(start==(void*)(UINTPTR)FIRST_POOL);
     GREG(GEN_VERSION)=ARAGATZ_IP_VERSION;
     for (unsigned i=0; i<channel_count; i++) registers[i][CAP_VERSION/4]=ARAGATZ_IP_VERSION;
     assert(!start_application());
     check_hvps();
+#if ARAGATZ_HVPS_LAB
+    assert(argc==2);
+    cmd("info","OK board=1 protocol=2 firmware=control-3.3-lab channels=1");
+    check_spi(argv[1]);
+    return 0;
+#else
+    (void)argc;
+    (void)argv;
+#endif
     if (channel_count==3) {
         check_three_channels();
         return 0;
     }
     check_udp();
-    cmd("info","OK board=1 protocol=2 firmware=control-3.2 channels=1");
+    cmd("info","OK board=1 protocol=2 firmware=control-3.3 channels=1");
     cmd("capture 2 start x","ERR NO_DEVICE");
     cmd("diag hp0 1","OK");cmd("gen start","ERR BUSY");
     cmd("diag hvps axi","ERR BUSY");

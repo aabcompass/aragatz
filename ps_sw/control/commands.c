@@ -220,7 +220,9 @@ static const char *dispatch(unsigned n,char **a,char *out)
                                  c->capacity,i+1,rd(c,CAP_ERRORS)|c->fault);
         }
         if (devices) APPEND(" capture_ops=config,configure,start,stop,trigger,status,stats,clear-errors,clear-stats gen_ops=config,configure,start,stop,pause,resume,status,stats,clear-stats");
-#if AR_HAVE_HVPS
+#if ARAGATZ_HVPS_LAB
+        if (devices) APPEND(" hvps_diag=read,axi,spi");
+#elif AR_HAVE_HVPS
         if (devices) APPEND(" hvps_diag=read,axi");
 #endif
         return NULL;
@@ -272,6 +274,13 @@ static const char *dispatch(unsigned n,char **a,char *out)
     if (n>=2 && IS(a[0],"diag") && IS(a[1],"hvps")) {
         if (n==2) return diag_hvps(0,out);
         if (n==3 && IS(a[2],"axi")) return diag_hvps(1,out);
+        if (n==3 && IS(a[2],"spi")) {
+#if ARAGATZ_HVPS_LAB
+            return diag_hvps_spi(out);
+#else
+            return "HVPS_LAB_ONLY";
+#endif
+        }
         return "SYNTAX";
     }
     if (n==3 && IS(a[0],"diag") && IS(a[1],"hp0")) {

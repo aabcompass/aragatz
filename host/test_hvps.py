@@ -39,3 +39,18 @@ class HvpsTest(unittest.TestCase):
         code, out, err = self.exchange(["--axi"], b"diag hvps axi\n", b"ERR HVPS_RESTORE\n")
         self.assertNotEqual(code, 0)
         self.assertIn("HVPS_RESTORE", err)
+
+    def test_spi(self):
+        code, out, err = self.exchange(["--spi"], b"diag hvps spi\n",
+                                       b"OK spi=pass exp_ready=1-0-1 dac_ready=1-0-1 restored=1\n")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["spi"], "pass")
+        code, out, err = self.exchange(["--spi"], b"diag hvps spi\n", b"ERR HVPS_EXP_UNCONFIRMED\n")
+        self.assertNotEqual(code, 0)
+        self.assertIn("HVPS_EXP_UNCONFIRMED", err)
+
+    def test_explicit_mode_only(self):
+        for invalid in (["--axi","--spi"], ["--sp"]):
+            result = subprocess.run([sys.executable, str(CLI), "--board", "127.0.0.1",
+                                     "diag", "hvps", *invalid], capture_output=True, timeout=4)
+            self.assertEqual(result.returncode, 2)

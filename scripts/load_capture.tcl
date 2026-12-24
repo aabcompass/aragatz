@@ -1,18 +1,18 @@
-# Run from a terminal: xsdb scripts/load_capture.tcl ?--cold? ?--control|--hw-tests?
+# Run from a terminal: xsdb scripts/load_capture.tcl ?--cold? ?--control|--hvps-lab|--hw-tests?
 # Default: replace the CPU0 application on an initialized Aragatz board.
 # --cold: reset the system and configure PL and PS from the exported platform.
-set usage "Usage: xsdb scripts/load_capture.tcl ?--cold? ?--control|--hw-tests?"
+set usage "Usage: xsdb scripts/load_capture.tcl ?--cold? ?--control|--hvps-lab|--hw-tests?"
 if {$argv eq "--help" || $argv eq "-h"} {
     puts $usage
     exit 0
 }
 foreach opt $argv {
-    if {$opt ni {--cold --control --hw-tests}} {
+    if {$opt ni {--cold --control --hvps-lab --hw-tests}} {
         puts stderr $usage
         exit 2
     }
 }
-if {"--control" in $argv && "--hw-tests" in $argv} {
+if {[llength [lsearch -all -inline -not -exact $argv --cold]] > 1} {
     puts stderr $usage
     exit 2
 }
@@ -20,7 +20,11 @@ set cold [expr {"--cold" in $argv}]
 set root [file dirname [file dirname [file normalize [info script]]]]
 set elf [file join $root build lwip_capture aragatz_capture.elf]
 set banner "Listening on TCP 5001"
-if {"--control" in $argv} {
+if {"--hvps-lab" in $argv} {
+    puts "HVPS SPI lab build. Use only with the HV module disconnected."
+    set elf [file join $root build hvps_lab aragatz_control.elf]
+    set banner "Control TCP 5002, data TCP 5003"
+} elseif {"--control" in $argv} {
     set elf [file join $root build control aragatz_control.elf]
     set banner "Control TCP 5002, data TCP 5003"
 } elseif {"--hw-tests" in $argv} {

@@ -5,7 +5,17 @@
 #include "xtime_l.h"
 #include <stddef.h>
 
-#define CONTROL_VERSION "3.2"
+#ifndef ARAGATZ_HVPS_LAB
+#define ARAGATZ_HVPS_LAB 0
+#endif
+#if ARAGATZ_HVPS_LAB
+#if !AR_HAVE_HVPS
+#error "HVPS lab diagnostics require an XSA and BSP with both HVPS windows"
+#endif
+#define CONTROL_VERSION "3.3-lab"
+#else
+#define CONTROL_VERSION "3.3"
+#endif
 #define POOL_SIZE 0x10000000U
 #define MAX_BANK_BYTES (POOL_SIZE / 2U)
 /* The smallest legal bank consists of a single two-frame event. */
@@ -75,6 +85,9 @@ void diag_service(void);
 const char *diag_start(struct channel *c);
 void diag_status(char *out);
 const char *diag_hvps(int test_axi, char *out);
+#if ARAGATZ_HVPS_LAB
+const char *diag_hvps_spi(char *out);
+#endif
 const char *log_control(unsigned argc, char **args, char *out);
 void log_printf(const char *format, ...) __attribute__((format(printf, 1, 2)));
 void log_service(void);

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Usage: ./scripts/build_capture.sh [--control|--hw-tests] [vitis_workspace]
+# Usage: ./scripts/build_capture.sh [--control|--hvps-lab|--hw-tests] [vitis_workspace]
 # ARM_GCC can override the compiler, e.g. ARM_GCC=/opt/Xilinx/.../arm-none-eabi-gcc.
 set -euo pipefail
 
@@ -7,10 +7,11 @@ root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 mode=capture
 case ${1:-} in
     --control)  mode=control; shift ;;
+    --hvps-lab) mode=hvps_lab; shift ;;
     --hw-tests) mode=hw-tests; shift ;;
 esac
 if (( $# > 1 )) || [[ ${1:-} == --* ]]; then
-    echo "Usage: $0 [--control|--hw-tests] [vitis_workspace]" >&2
+    echo "Usage: $0 [--control|--hvps-lab|--hw-tests] [vitis_workspace]" >&2
     exit 2
 fi
 ws=$(cd -- "${1:-$root/vitis_workspace}" && pwd)
@@ -24,11 +25,15 @@ out="$root/build/lwip_capture"
 
 name=aragatz_capture
 flags=()
-if [[ $mode == control ]]; then
+if [[ $mode == control || $mode == hvps_lab ]]; then
     app="$root/ps_sw/control"
-    out="$root/build/control"
+    out="$root/build/$mode"
     name=aragatz_control
     flags+=(-Wl,--wrap=outbyte)
+    if [[ $mode == hvps_lab ]]; then
+        flags+=(-DARAGATZ_HVPS_LAB=1)
+        echo "HVPS SPI lab build. Use only with the HV module disconnected."
+    fi
 elif [[ $mode == hw-tests ]]; then
     app="$root/ps_sw/baremetal"
     out="$root/build/hw_tests"
@@ -103,7 +108,7 @@ mkdir -p -- "$out"
 stage=$(mktemp -d "$out/.compile.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 # Reserve Capture DDR in a private copy of the echo linker script.
-if [[ $mode == control ]]; then
+if [[ $mode == control || $mode == hvps_lab ]]; then
     python3 -B "$app/layout.py" "$ws/$platform/export/$platform/hw/design_1_wrapper.xsa" "$inc/xparameters.h" "$echo_src/lscript.ld" "$stage"
     sources=("$app"/*.c)
 else

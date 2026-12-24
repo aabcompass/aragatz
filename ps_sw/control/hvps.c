@@ -1,5 +1,5 @@
-/* HVPS diagnostics for the legacy Module References. No startup code, IRQ
- * changes, SPI transactions or writes to outputs. See docs/hvps.md. */
+/* HVPS diagnostics for the legacy Module References. No startup code or IRQ
+ * changes. Only the lab ELF can issue fixed SPI probes. See docs/hvps.md. */
 #include "control.h"
 #include <stdio.h>
 
@@ -8,8 +8,98 @@
 #define HK_BASE   XPAR_HV_HK_BD_0_BASEADDR
 enum {
     CATH_ADCV = 0x04, CATH_GTU_WIDTH = 0x18, CATH_DIVIDER = 0x30,
-    HK_READY = 0x04, HK_EXP_NOT_DAC = 0x08, HK_INTR_LEVEL = 0x0c
+    HK_START = 0x00, HK_READY = 0x04, HK_EXP_NOT_DAC = 0x08, HK_INTR_LEVEL = 0x0c,
+    HK_DATA1 = 0x10, HK_DATA2 = 0x18, HK_DATA3 = 0x1c
 };
+
+#if ARAGATZ_HVPS_LAB
+/* Only for the board with the HV module physically disconnected. READY is
+ * multiplexed by EXP_NOT_DAC. Keep selection and data stable throughout
+ * each frame. The raw lwIP callback is synchronous, so bound both waits. */
+static int spi_locked;
+static const unsigned spi_regs[] = {HK_EXP_NOT_DAC, HK_DATA1, HK_DATA2, HK_DATA3};
+enum { SPI_WORDS = sizeof spi_regs / sizeof spi_regs[0] };
+
+static int spi_idle(void)
+{
+    return !(Xil_In32(HK_BASE + HK_START) & 1U) && (Xil_In32(HK_BASE + HK_READY) & 1U);
+}
+
+static const char *spi_frame(unsigned exp, uint32_t start, uint32_t select, unsigned *us)
+{
+    /* MCP23S08 read IODIR at address 0, or three MAX5135 NOP words.
+     * The diagnostic has no path for user-supplied payloads. */
+    const uint32_t frame[SPI_WORDS] = {(select & ~1U) | exp, exp ? 0x410000U : 0U, 0, 0};
+    for (unsigned i=0; i<SPI_WORDS; ++i) {
+        UINTPTR reg = HK_BASE + spi_regs[i];
+        Xil_Out32(reg, frame[i]);
+        if (Xil_In32(reg) != frame[i]) return "HVPS_SPI_SETUP";
+        if (!i && !spi_idle()) return "HVPS_SPI_BUSY";
+    }
+    if (!spi_idle()) return "HVPS_SPI_BUSY";
+    /* spi_if.vhd waits for START high and then low before dropping READY.
+     * Poll on the PS immediately after the falling edge, without logging. */
+    Xil_Out32(HK_BASE + HK_START, start | 1U);
+    XTime begin = now_ticks();
+    Xil_Out32(HK_BASE + HK_START, start);
+    int busy_seen = 0;
+    const XTime ticks_per_second = COUNTS_PER_SECOND;
+    const XTime limit = (ticks_per_second + 4999ULL) / 5000ULL;  /* 200 us */
+    for (unsigned poll=0; poll<4096; ++poll) {
+        unsigned ready = Xil_In32(HK_BASE + HK_READY) & 1U;
+        XTime elapsed = now_ticks() - begin;
+        if (elapsed >= limit) break;
+        if (!ready) busy_seen = 1;
+        else if (busy_seen) {
+            *us = (unsigned)((elapsed * 1000000ULL + ticks_per_second/2) / ticks_per_second);
+            return NULL;
+        }
+    }
+    if (!busy_seen) return exp ? "HVPS_EXP_UNCONFIRMED" : "HVPS_DAC_UNCONFIRMED";
+    return exp ? "HVPS_EXP_TIMEOUT" : "HVPS_DAC_TIMEOUT";
+}
+
+const char *diag_hvps_spi(char *out)
+{
+    if (spi_locked) return "HVPS_SPI_LOCKED";
+    if (diag_busy() || (gen_rd(GEN_STATUS) & 1U)) return "BUSY";
+    for (unsigned i=0; i<channel_count; ++i) {
+        struct channel *c = &channels[i];
+        if (c->enabled || c->active >= 0 || c->used || c->fault) return "BUSY";
+        unsigned state = rd(c,CAP_STATUS) & 15U;
+        if (state != CAP_STATE_IDLE && state != CAP_STATE_END) return "BUSY";
+    }
+    if (!spi_idle()) return "HVPS_SPI_BUSY";
+    uint32_t start = Xil_In32(HK_BASE + HK_START);
+    if (start & 1U) return "HVPS_SPI_BUSY";
+    uint32_t saved[SPI_WORDS];
+    for (unsigned i=0; i<SPI_WORDS; ++i) saved[i] = Xil_In32(HK_BASE + spi_regs[i]);
+
+    unsigned exp_us = 0, dac_us = 0;
+    const char *error = spi_frame(1, start, saved[0], &exp_us);
+    if (!error) error = spi_frame(0, start, saved[0], &dac_us);
+    /* A stuck engine may still be using the parallel inputs. Never switch
+     * the mux or issue another START while its state is uncertain. */
+    if (!spi_idle()) {
+        spi_locked = 1;
+        return error ? error : "HVPS_SPI_LOCKED";
+    }
+    /* Restore data first and selector last. START is already low. */
+    for (unsigned i=SPI_WORDS; i>0; --i) Xil_Out32(HK_BASE + spi_regs[i-1], saved[i-1]);
+    int restored = Xil_In32(HK_BASE + HK_START) == start;
+    for (unsigned i=0; i<SPI_WORDS; ++i)
+        if (Xil_In32(HK_BASE + spi_regs[i]) != saved[i]) restored = 0;
+    if (!restored || !spi_idle()) {
+        spi_locked = 1;
+        return "HVPS_SPI_RESTORE";
+    }
+    if (error) return error;
+    snprintf(out, RESPONSE_SIZE,
+             "OK spi=pass exp_ready=1-0-1 exp_us=%u dac_ready=1-0-1 dac_us=%u"
+             " restored=1 hvon=unknown hvok=unknown", exp_us, dac_us);
+    return NULL;
+}
+#endif
 
 /* slv_reg15 and slv_reg31 are independent, unused 32-bit storage in
  * hvps_ctrl 5b5b3e8. Re-audit both offsets before changing that revision. */

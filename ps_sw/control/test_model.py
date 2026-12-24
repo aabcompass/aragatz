@@ -17,7 +17,10 @@ class ModelTest(unittest.TestCase):
     def test_three_channels(self):
         self.run_controller(3)
 
-    def run_controller(self, channels):
+    def test_spi_lab(self):
+        self.run_controller(1, lab=True)
+
+    def run_controller(self, channels, lab=False):
         with tempfile.TemporaryDirectory() as tmp:
             include = Path(tmp)
             (include / "lwip").mkdir()
@@ -30,10 +33,12 @@ class ModelTest(unittest.TestCase):
             subprocess.run([
                 "cc", "-Wall", "-Wextra", "-Werror", "-O2", "-no-pie", "-DARAGATZ_HOST_TEST",
                 *(["-DARAGATZ_TEST_THREE"] if channels == 3 else []),
+                *(["-DARAGATZ_HVPS_LAB=1"] if lab else []),
                 "-I", str(include), "-I", str(APP), "-I", str(APP/"tests"),
                 "-I", str(APP.parent/"baremetal/include"), str(APP/"tests/model.c"),
                 *(str(APP/name) for name in ("banks.c", "commands.c", "diag.c", "hvps.c", "network.c", "debug.c")),
                 "-Wl,--defsym,__aragatz_capture_base=0x10000000,"
                 f"--defsym,__aragatz_capture_limit={((1 + channels) << 28):#x}",
                 "-o", str(exe)], check=True)
-            subprocess.run([str(exe)], check=True, timeout=10)
+            for args in ([["exp"], ["dac"], ["restore"]] if lab else [[]]):
+                subprocess.run([str(exe), *args], check=True, timeout=10)
