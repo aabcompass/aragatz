@@ -62,7 +62,7 @@ set xdc_dir [file join $root constraints]
 
 if {[file isdirectory $xdc_dir]} {
     foreach f [glob -nocomplain -directory $xdc_dir *.xdc] {
-        # The base BD has no HVPS ports. Check for the modules after opening it.
+        # add_hvps_xdc checks the external ports after the PS preset and BD edits.
         if {[file tail $f] eq "hvps.xdc"} { continue }
         add_files -norecurse -fileset constrs_1 $f
     }
@@ -81,10 +81,6 @@ if {[llength $bd] != 1} {
 }
 
 open_bd_design $bd
-if {[llength [get_bd_cells -quiet hv_hk_bd_0]] ||
-    [llength [get_bd_cells -quiet axi_cathode_ctrl_bd_0]]} {
-    source [file join $script_dir add_hvps_xdc.tcl]
-}
 
 # Apply the known-good Zynq-7000 PS preset (DDR, MIO, peripheral clocks).
 # The preset defines procs; 'source' alone does NOT apply its settings.
@@ -122,8 +118,12 @@ puts "PS7 preset: $preset_file"
 puts "PS7 DDR: [get_property CONFIG.PCW_UIPARAM_DDR_PARTNO $ps]"
 puts "PS7 DDR high address: [get_property CONFIG.PCW_DDR_RAM_HIGHADDR $ps]"
 
-validate_bd_design
+# Replay the same steps as in the interactive project. Only this clean-build
+# entry point saves the resulting design. The preset enables IRQ_F2P.
+source [file join $script_dir add_hvps_bd.tcl]
+source [file join $script_dir add_hvps_xdc.tcl]
 save_bd_design
+puts "HVPS: saved design_1 in the new project at $build_dir"
 
 # Generate top-level HDL wrapper.
 set wrapper [make_wrapper -files $bd -top]
@@ -139,5 +139,5 @@ puts "========================================"
 puts "Aragatz reconstructed from Git"
 puts "Project: $build_dir"
 puts "Camera RTL files: [llength $rtl_sources]"
-puts "Block Design: design_1"
+puts "Block Design: design_1 (Capture, Generator, HVPS)"
 puts "========================================"
