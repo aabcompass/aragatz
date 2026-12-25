@@ -1,4 +1,5 @@
 """Run production control, diagnostic and TCP callbacks against a Linux register model."""
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -37,9 +38,17 @@ class ModelTest(unittest.TestCase):
                 "-I", str(include), "-I", str(APP), "-I", str(APP/"tests"),
                 "-I", str(APP.parent/"baremetal/include"), str(APP/"tests/model.c"),
                 *(str(APP/name) for name in ("banks.c", "commands.c", "diag.c", "hvps.c",
-                                             "hvps_service.c", "network.c", "debug.c")),
-                "-Wl,--defsym,__aragatz_capture_base=0x10000000,"
+                                             "hvps_service.c", "ps_startup.c", "network.c", "debug.c")),
+                "-Wl,--wrap=main,--defsym,__aragatz_capture_base=0x10000000,"
                 f"--defsym,__aragatz_capture_limit={((1 + channels) << 28):#x}",
                 "-o", str(exe)], check=True)
-            for args in ([["exp"], ["dac"], ["restore"], ["cathode"]] if lab else [[]]):
-                subprocess.run([str(exe), *args], check=True, timeout=10)
+            cases = ["exp", "dac", "restore", "cathode"] if lab else ["normal"]
+            if lab:
+                cases.extend(["reset", "shifters", "divisor", "source", "pll", "strap",
+                              "throttle", "width", "layout"])
+            elif channels == 3:
+                cases.append("width2")
+            for case in cases:
+                with self.subTest(case=case):
+                    subprocess.run([str(exe)], env=dict(os.environ, AR_MODEL_CASE=case),
+                                   check=True, timeout=10)

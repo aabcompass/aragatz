@@ -27,6 +27,13 @@ class HvpsTest(unittest.TestCase):
                 out, err = client.communicate(timeout=4)
                 return client.returncode, out, err
 
+    def test_ps_startup_snapshot(self):
+        for state in ("ok pl=ready reason=none", "mismatch pl=skipped reason=HP_WIDTH"):
+            reply = f"OK ps={state} stage=pre_main ps_writes=0 fclk0_hz=200000000\n"
+            code, out, err = self.exchange([], b"diag ps\n", reply.encode(), ("diag", "ps"))
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(out)["reason"], state.split("=")[-1])
+
     def test_default_reads_only(self):
         code, out, err = self.exchange([], b"diag hvps\n", b"OK ready=1 hvon=unknown\n")
         self.assertEqual(code, 0, err)

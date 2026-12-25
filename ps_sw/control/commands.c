@@ -209,7 +209,13 @@ static const char *ddr_command(unsigned n, char **a, char *out)
 
 static const char *dispatch(unsigned n,char **a,char *out)
 {
-    if (n==1 && IS(a[0],"info")) { APPEND(" board=1 protocol=2 firmware=control-" CONTROL_VERSION " channels=%u",(unsigned)channel_count); return NULL; }
+    if (n==1 && IS(a[0],"info")) {
+        APPEND(" board=1 protocol=2 firmware=control-" CONTROL_VERSION " channels=%u",(unsigned)channel_count);
+        if (!control_ready()) APPEND(" mode=diagnostic");
+        return NULL;
+    }
+    if (n==2 && IS(a[0],"diag") && IS(a[1],"ps")) { diag_ps(out); return NULL; }
+    if (!control_ready()) return "PL_UNAVAILABLE";
     if (n==1 && (IS(a[0],"devices") || IS(a[0],"status"))) {
         int devices=IS(a[0],"devices");
         APPEND(" gen0=%u",gen_rd(devices ? GEN_VERSION : GEN_STATUS));

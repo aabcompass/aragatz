@@ -12,9 +12,9 @@
 #if !AR_HAVE_HVPS
 #error "HVPS lab diagnostics require an XSA and BSP with both HVPS windows"
 #endif
-#define CONTROL_VERSION "3.5-lab"
+#define CONTROL_VERSION "3.6-lab"
 #else
-#define CONTROL_VERSION "3.5"
+#define CONTROL_VERSION "3.6"
 #endif
 #define POOL_SIZE 0x10000000U
 #define MAX_BANK_BYTES (POOL_SIZE / 2U)
@@ -71,6 +71,9 @@ static inline struct bank *tail_bank(struct channel *c) {
 }
 static inline XTime now_ticks(void) { XTime t; XTime_GetTime(&t); return t; }
 int layout_init(void);
+const char *ps_startup_error(void);
+int control_ready(void);
+void diag_ps(char *out);
 const char *validate_config(struct config cfg);
 const char *begin_run(struct channel *c, const char *token);
 void set_config(struct channel *c, struct config cfg);

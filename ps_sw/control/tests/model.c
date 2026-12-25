@@ -113,7 +113,47 @@ static void spi_write(unsigned offset, uint32_t value) {
     hk[offset/4]=value;
 }
 #endif
+/* The linked main wrapper must take the snapshot before echo main.
+ * Make any late PS read, early PL access or unexpected offset fatal. */
+static unsigned slcr_reads, afi_reads, pl_accesses;
+static int in_main;
+static const char *scenario(void) {
+    const char *name = getenv("AR_MODEL_CASE");
+    return name ? name : "normal";
+}
+static uint32_t ps_read(UINTPTR a) {
+    assert(!in_main);
+    const char *fault = scenario();
+    if (a>=0xf8008000U) {
+        ++afi_reads;
+        unsigned port = (a-0xf8008000U)/4096;
+        assert(port < channel_count);
+        if ((a&4095)==0) return port==2 && !strcmp(fault,"width2");
+        assert((a&4095)==0x14);
+        return 0xf00U | (!port && !strcmp(fault,"width"));
+    }
+    ++slcr_reads;
+    switch (a) {
+    case 0xf8000100: return 0x30008;
+    case 0xf8000104: return 0x20008;
+    case 0xf8000108: return 0x1e008;
+    case 0xf800010c: return !strcmp(fault,"pll") ? 0x3b : 0x3f;
+    case 0xf8000120: return 0x1f000200;
+    case 0xf8000124: return 0x0c200003;
+    case 0xf8000140: return 0x00800101;
+    case 0xf8000170: return !strcmp(fault,"divisor") ? 0x100a00 :
+                            !strcmp(fault,"source") ? 0x100520 : 0x100500;
+    case 0xf8000178: return !strcmp(fault,"throttle");
+    case 0xf8000240: return !strcmp(fault,"reset");
+    case 0xf800025c: return !strcmp(fault,"strap") ? 0x15 : 0x05;
+    case 0xf8000900: return !strcmp(fault,"shifters") ? 10 : 15;
+    default: abort();
+    }
+}
 uint32_t Xil_In32(UINTPTR a) {
+    if (a>=0xf8000000U) return ps_read(a);
+    assert(in_main);
+    ++pl_accesses;
 #if AR_HAVE_HVPS
     /* Reject every undeclared offset and exercise the masks on status bits. */
     if (a >= 0x43c00000 && a < 0x43c30000) {
@@ -160,6 +200,8 @@ static void capture_event(unsigned channel, unsigned index) {
 }
 static void event(unsigned index) { capture_event(0, index); }
 void Xil_Out32(UINTPTR a,uint32_t value) {
+    assert(in_main && a<0xf8000000U);
+    ++pl_accesses;
 #if AR_HAVE_HVPS
     if (a >= 0x43c00000 && a < 0x43c30000) {
 #if ARAGATZ_HVPS_LAB
@@ -769,29 +811,69 @@ static void check_three_channels(void)
     puts("PASS: three Capture queues, independent STOP and round-robin ACK");
 }
 
-int main(int argc, char **argv){
+static void check_diagnostic_mode(void) {
+    int layout = !strcmp(scenario(),"layout");
+    assert(ports[0].accept && !ports[1].accept && !control_ready());
+    assert(layout ? pl_accesses>0 : !pl_accesses);
+    unsigned accesses = pl_accesses;
+    struct tcp_pcb peer={0};
+    assert(ports[0].accept(ports[0].arg,&peer,0)==ERR_OK);
+    feed(&peer,"diag ps\n");
+    transfer_data();
+    assert(closed && queued>0);
+    tx[queued]=0;
+    const char *reply=(const char *)tx;
+    const char *why=layout ? "reason=LAYOUT" :
+                    !strcmp(scenario(),"reset") ? "reason=FPGA_RESET" :
+                    !strcmp(scenario(),"shifters") ? "reason=LEVEL_SHIFTERS" :
+                    !strcmp(scenario(),"throttle") ? "reason=FCLK0_THROTTLE" :
+                    !strncmp(scenario(),"width",5) ? "reason=HP_WIDTH" : "reason=FCLK0 ";
+    assert(strstr(reply,why) && strstr(reply,"stage=pre_main ps_writes=0"));
+    assert(strstr(reply,layout ? "ps=ok pl=failed" : "ps=mismatch pl=skipped"));
+    if (!strcmp(scenario(),"width")) assert(strstr(reply,"hp0_rd=64 hp0_wr=32"));
+    if (!strcmp(scenario(),"width2")) assert(strstr(reply,"hp2_rd=32 hp2_wr=64"));
+    if (!layout && strncmp(scenario(),"width",5)) assert(!afi_reads);
+    cmd("info","OK board=1 protocol=2");
+    cmd("devices","ERR PL_UNAVAILABLE");
+    cmd("capture 1 status","ERR PL_UNAVAILABLE");
+    cmd("gen start","ERR PL_UNAVAILABLE");
+    cmd("reg read d1 VERSION","ERR PL_UNAVAILABLE");
+    cmd("diag hvps","ERR PL_UNAVAILABLE");
+    cmd("diag hp0 1","ERR PL_UNAVAILABLE");
+    cmd("hvps all configure dac 0","ERR PL_UNAVAILABLE");
+    for (int i=0; i<10; ++i) transfer_data();
+    assert(pl_accesses==accesses);
+    printf("PASS: cached PS diagnostic, %s, no further PL access\n",why);
+}
+
+int main(void){
+    assert(slcr_reads==12 && !pl_accesses);
+    in_main=1;
     void *start=mmap((void*)(UINTPTR)FIRST_POOL,channel_count*POOL_SIZE,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED_NOREPLACE,-1,0);
     assert(start==(void*)(UINTPTR)FIRST_POOL);
     GREG(GEN_VERSION)=ARAGATZ_IP_VERSION;
     for (unsigned i=0; i<channel_count; i++) registers[i][CAP_VERSION/4]=ARAGATZ_IP_VERSION;
+    if (!strcmp(scenario(),"layout")) GREG(GEN_VERSION)=0;
     assert(!start_application());
+    if (!control_ready()) { check_diagnostic_mode(); return 0; }
+    assert(!strcmp(scenario(),"normal") || !strcmp(scenario(),"exp") ||
+           !strcmp(scenario(),"dac") || !strcmp(scenario(),"restore") || !strcmp(scenario(),"cathode"));
+    assert(afi_reads==channel_count*2 && ports[1].accept);
+    cmd("diag ps","OK ps=ok pl=ready reason=none stage=pre_main ps_writes=0 fclk0_hz=200000000"
+        " fpga0_clk=0x00100500 throttle=0 fpga_rst=0x00000000 lvl_shftr=0xf");
     check_hvps();
 #if ARAGATZ_HVPS_LAB
-    assert(argc==2);
-    cmd("info","OK board=1 protocol=2 firmware=control-3.5-lab channels=1");
-    if (!strcmp(argv[1],"cathode")) check_cathode_start();
-    else check_spi(argv[1]);
+    cmd("info","OK board=1 protocol=2 firmware=control-3.6-lab channels=1");
+    if (!strcmp(scenario(),"cathode")) check_cathode_start();
+    else check_spi(scenario());
     return 0;
-#else
-    (void)argc;
-    (void)argv;
 #endif
     if (channel_count==3) {
         check_three_channels();
         return 0;
     }
     check_udp();
-    cmd("info","OK board=1 protocol=2 firmware=control-3.5 channels=1");
+    cmd("info","OK board=1 protocol=2 firmware=control-3.6 channels=1");
     cmd("capture 2 start x","ERR NO_DEVICE");
     cmd("diag hp0 1","OK");cmd("gen start","ERR BUSY");
     cmd("diag hvps axi","ERR BUSY");

@@ -22,7 +22,9 @@ struct session {
 };
 static struct session ctl,data;
 static unsigned turn;
-static int online;
+static int online, ready;
+
+int control_ready(void) { return ready; }
 
 static void lost(void *arg,err_t e)
 {
@@ -179,9 +181,16 @@ static void pump(struct session *s)
 void print_app_header(void) { xil_printf("Aragatz control v" CONTROL_VERSION ", science data v2\r\n"); }
 int start_application(void)
 {
-    if(!layout_init()) { xil_printf("Capture map/IP mismatch\r\n"); return -1; }
+    /* No PL access when the PS handoff is incompatible. Retain the
+     * control socket for info and the cached PS snapshot in either case. */
+    ready = !ps_startup_error() && layout_init();
     struct tcp_pcb *listener=listen_on(5002,&ctl);
     if(!listener) return -1;
+    if (!ready) {
+        online=1;
+        xil_printf("Diagnostics only on TCP 5002. Run aragatz diag ps\r\n");
+        return 0;
+    }
     if(!listen_on(5003,&data)) { tcp_close(listener); return -1; }
     online=1;
     xil_printf("Control TCP 5002, data TCP 5003\r\n");
@@ -190,6 +199,7 @@ int start_application(void)
 int transfer_data(void)
 {
     if (online) {
+        if (!ready) { pump(&ctl); return 0; }
         service_channels();
 #if ARAGATZ_HVPS_LAB
         hvps_service();

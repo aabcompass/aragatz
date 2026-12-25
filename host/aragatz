@@ -390,6 +390,10 @@ clock=posix reports the last trigger time per channel as Unix seconds and
 GTUs since the start of that second. gtu_ns gives the GTU duration in ns.""")
     diag = command(groups, "diag", "Run and inspect hardware diagnostics.")
     tests = subcommands(diag)
+    command(tests, "ps", "Read the saved PS boot registers and Control startup checks.", """\
+Captured before the Vitis echo main. No new register access on this request.
+The FCLK0 value assumes a 100/3 MHz reference. PL readiness covers the
+Capture and generator layout checks, not bitstream identity or DDR tests.""")
     hvps = command(tests, "hvps", "Inspect HVPS or run an explicit lab test.", """\
 The default request only reads registers. READY refers to the selected SPI
 engine, intr_level is active low. HVON and HVOK require external feedback.
@@ -455,6 +459,7 @@ def execute(args):
         if op == "banks":
             return live
         return bank_toc(live, archive, args.channel, args.limit or 10)
+    if group=="diag" and op=="ps": return call(group,op)
     if group=="diag" and op=="hvps":
         if args.expanders: return call(group,op,"expanders")
         if args.spi: return call(group,op,"spi")
