@@ -10,13 +10,13 @@ CLI = Path(__file__).with_name("aragatz")
 
 
 class HvpsTest(unittest.TestCase):
-    def exchange(self, flags, request, reply):
+    def exchange(self, flags, request, reply, group=("diag", "hvps")):
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             listener.listen()
             listener.settimeout(4)
             args = [sys.executable, str(CLI), "--json", "--board", "127.0.0.1", "--port",
-                    str(listener.getsockname()[1]), "--timeout", "3", "diag", "hvps", *flags]
+                    str(listener.getsockname()[1]), "--timeout", "3", *group, *flags]
             with subprocess.Popen(args, text=True, stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE) as client:
                 with listener.accept()[0] as peer:
@@ -50,7 +50,43 @@ class HvpsTest(unittest.TestCase):
         self.assertIn("HVPS_EXP_UNCONFIRMED", err)
 
     def test_explicit_mode_only(self):
-        for invalid in (["--axi","--spi"], ["--sp"]):
+        for invalid in (["--axi","--spi"], ["--spi","--expanders"], ["--axi","--expanders"], ["--sp"], ["--exp"]):
             result = subprocess.run([sys.executable, str(CLI), "--board", "127.0.0.1",
                                      "diag", "hvps", *invalid], capture_output=True, timeout=4)
             self.assertEqual(result.returncode, 2)
+
+    def test_expanders(self):
+        code, out, err = self.exchange(["--expanders"], b"diag hvps expanders\n",
+                                       b"OK frames=6 restored=1 exp1_iodir=0xff hvok=unknown\n")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["exp1_iodir"], "0xff")
+
+    def test_dac_jobs(self):
+        for args, wire, reply, key, value in (
+            ("status --ec all", "all status", "id=1 result=sent frames=3", "result", "sent"),
+            ("config --ec 4,1", "4,1 config", "ec4_dac=1 ec1_dac=2", "ec1_dac", "2"),
+            ("configure --ec all --dac 0", "all configure dac 0", "accepted=1 id=1", "id", "1"),
+            ("configure --dac 4095,0 --ec 4,1", "4,1 configure dac 4095,0", "accepted=1 id=2", "id", "2"),
+        ):
+            with self.subTest(args=args):
+                code, out, err = self.exchange(args.split(), f"hvps {wire}\n".encode(),
+                                               f"OK {reply}\n".encode(), ("hvps",))
+                self.assertEqual(code, 0, err)
+                self.assertEqual(json.loads(out)[key], value)
+        code, _, err = self.exchange(["configure","--ec","1","--dac","0"], b"hvps 1 configure dac 0\n",
+                                     b"ERR HVPS_NEED_ALL_DAC\n", ("hvps",))
+        self.assertNotEqual(code, 0)
+        self.assertIn("HVPS_NEED_ALL_DAC", err)
+
+    def test_reject_invalid_jobs_before_connect(self):
+        invalid = ["--ec 0 --dac 0", "--ec 10 --dac 1", "--ec 1,1 --dac 0",
+                   "--ec 1,,2 --dac 1", "--ec all --dac 1,2", "--ec 1,2 --dac 1,2,3",
+                   "--ec 1,2 --dac 0,4096", "--ec 1 --dac 0xff", "--ec 1 --dac -1",
+                   "--ec 1 --dac 2,", "--ec 4,1 --dac 1,,2", "--ec 1 --dac ²",
+                   "--ec 1 --dac 1 --dac 2", "--ec 1 --ec 2 --dac 3",
+                   "--ec 1 --da 1", "--ec 1", "--dac 0", "--ec all --cathode 1"]
+        for flags in invalid:
+            with self.subTest(flags=flags):
+                result = subprocess.run([sys.executable, str(CLI), "--board", "127.0.0.1",
+                                         "hvps", "configure", *flags.split()], capture_output=True, timeout=4)
+                self.assertEqual(result.returncode, 2, result.stderr)

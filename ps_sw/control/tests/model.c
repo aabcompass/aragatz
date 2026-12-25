@@ -75,7 +75,12 @@ static unsigned hv_reads, hv_writes, fail_write;
  * The two engines take different numbers of simulated microseconds. */
 static uint32_t hk[8] = {0, 0, 0xfffffffeU, 0, 0x1234, 0, 0x56, 0x78};
 static unsigned started, remaining, skip_frame, stuck_frame, bad_setup, bad_restore;
+static uint32_t frames[6][4];
 static uint32_t spi_read(unsigned offset) {
+    if (offset==20) {
+        assert(!remaining && (hk[2]&1) && started);
+        return 0xffffffa0U + started;
+    }
     if (offset==4) {
         unsigned delay = (hk[2]&1) ? 8 : 24;
         if (remaining && started==stuck_frame) return 0xfffffffeU;
@@ -88,8 +93,11 @@ static void spi_write(unsigned offset, uint32_t value) {
     assert(!remaining);
     assert(offset==0 || offset==8 || offset==16 || offset==24 || offset==28);
     if (offset==0 && (value&1)) {
-        assert(!hk[0] && (hk[2]&1)==(started==0));
-        assert(hk[4]==(started ? 0U : 0x410000U) && !hk[6] && !hk[7]);
+        assert(!hk[0] && started<6);
+        frames[started][0]=hk[2]&1;
+        frames[started][1]=hk[4];
+        frames[started][2]=hk[6];
+        frames[started][3]=hk[7];
     } else if (offset==0) {
         assert(hk[0]==1 && !value);
         ++started;
@@ -209,6 +217,9 @@ static void cmd(const char *s,const char *prefix){
 static void check_hvps(void) {
 #if !ARAGATZ_HVPS_LAB
     cmd("diag hvps spi","ERR HVPS_LAB_ONLY");
+    cmd("diag hvps expanders","ERR HVPS_LAB_ONLY");
+    cmd("hvps all configure dac 0","ERR HVPS_LAB_ONLY");
+    cmd("hvps 1 status","ERR HVPS_LAB_ONLY");
 #endif
 #if AR_HAVE_HVPS
     cmd("devices","OK ");
@@ -242,6 +253,91 @@ static void check_hvps(void) {
 #endif
 }
 #if ARAGATZ_HVPS_LAB
+static void check_expanders(void) {
+    const uint32_t expected[]={0x4100ff,0x4105ff,0x4300ff,0x4305ff,0x4500ff,0x4505ff};
+    cmd("diag hvps expanders","OK frames=6 restored=1 exp1_iodir=0xa1 exp1_iocon=0xa2"
+        " exp2_iodir=0xa3 exp2_iocon=0xa4 exp3_iodir=0xa5 exp3_iocon=0xa6 hvon=unknown hvok=unknown");
+    assert(started==6);
+    for (unsigned i=0; i<6; ++i)
+        assert(frames[i][0] && frames[i][1]==expected[i] && !frames[i][2] && !frames[i][3]);
+    started=0; skip_frame=4;
+    cmd("diag hvps expanders","ERR HVPS_EXP_UNCONFIRMED");
+    assert(started==4);
+    started=skip_frame=0;
+}
+
+static void check_dac(void) {
+    unsigned reads=hv_reads, writes=hv_writes;
+    cmd("hvps 4,1 config","OK id=0 result=idle frames=0 dac_known=0 error=none ec4_dac=unknown ec1_dac=unknown");
+    cmd("hvps 1 status","OK id=0 result=idle frames=0 dac_known=0 error=none ec1_id=0 ec1_result=idle"
+        " ec1_error=none ec1_hvon=unknown ec1_hvok=unknown ec1_age_ms=unknown");
+    cmd("hvps all on","ERR HVPS_ON_BLOCKED");
+    cmd("hvps 2 off","ERR HVPS_OFF_UNCONFIRMED");
+    cmd("hvps all configure cathode 0","ERR SYNTAX");
+    cmd("hvps all configure dac 1 dac 2","ERR SYNTAX");
+    cmd("hvps 1,1 configure dac 1","ERR HVPS_EC");
+    cmd("hvps 0 configure dac 1","ERR HVPS_EC");
+    cmd("hvps 10 configure dac 1","ERR HVPS_EC");
+    cmd("hvps 1,,2 configure dac 1","ERR HVPS_EC");
+    cmd("hvps 1, configure dac 1","ERR HVPS_EC");
+    cmd("hvps 1,2 configure dac 1,2,3","ERR HVPS_DAC");
+    cmd("hvps all configure dac 0,1,2,3,4,5,6,7,4096","ERR HVPS_DAC");
+    cmd("hvps all configure dac 1,2,3,4,5,6,7,8,9,0","ERR HVPS_DAC");
+    cmd("hvps all configure dac 1,","ERR HVPS_DAC");
+    cmd("hvps all configure dac -1","ERR HVPS_DAC");
+    cmd("hvps all configure dac 0x100","ERR HVPS_DAC");
+    cmd("hvps all configure dac 4294967296","ERR HVPS_DAC");
+    cmd("hvps 1 configure dac 1","ERR HVPS_NEED_ALL_DAC");
+    assert(reads==hv_reads && writes==hv_writes);
+    GREG(GEN_STATUS)=1; cmd("hvps all configure dac 0","ERR BUSY"); GREG(GEN_STATUS)=0;
+    channels[0].used=1; cmd("hvps all configure dac 0","ERR BUSY"); channels[0].used=0;
+    cmd("hvps 9,8,7,6,5,4,3,2,1 configure dac 9,8,7,6,5,4,3,2,1","OK accepted=1 id=1");
+    assert(hvps_busy() && !started && writes==hv_writes);
+    cmd("hvps all configure dac 0","ERR BUSY");
+    cmd("diag hvps spi","ERR BUSY");
+    cmd("diag hvps axi","ERR BUSY");
+    cmd("diag hvps expanders","ERR BUSY");
+    cmd("diag hp0 1","ERR BUSY");
+    cmd("gen start","ERR BUSY");
+    cmd("capture 1 start 11111111111111111111111111111111","ERR BUSY");
+    transfer_data();
+    assert(started==1 && hvps_busy());
+    reads=hv_reads; writes=hv_writes;
+    cmd("hvps 4 status","OK id=1 result=pending frames=1 dac_known=0 error=none ec4_id=1 ec4_result=pending");
+    assert(hv_reads==reads && hv_writes==writes);
+    transfer_data(); assert(started==2 && hvps_busy());
+    transfer_data(); assert(started==3 && !hvps_busy());
+    const uint32_t full[3][4]={{0,0x310010,0x310040,0x310070},
+                               {0,0x320020,0x320050,0x320080},
+                               {0,0x340030,0x340060,0x340090}};
+    assert(!memcmp(frames,full,sizeof full));
+    cmd("hvps all config","OK id=1 result=sent frames=3 dac_known=1 error=none"
+        " ec1_dac=1 ec2_dac=2 ec3_dac=3 ec4_dac=4 ec5_dac=5 ec6_dac=6 ec7_dac=7 ec8_dac=8 ec9_dac=9");
+    started=0;
+    cmd("hvps 4,1 configure dac 4095,0","OK accepted=1 id=2");
+    for (int i=0; i<3; ++i) transfer_data();
+    assert(started==3 && !frames[0][0] && frames[0][1]==0x310000 &&
+           frames[0][2]==0x31fff0 && frames[0][3]==0x310070);
+    assert(!memcmp(frames+1,full+1,2*sizeof full[0]));
+    cmd("hvps 1,4,7 config","OK id=2 result=sent frames=3 dac_known=1 error=none ec1_dac=0 ec4_dac=4095 ec7_dac=7");
+    cmd("hvps 7 status","OK id=2 result=sent frames=3 dac_known=1 error=none ec7_id=1 ec7_result=sent");
+    started=0; skip_frame=2;
+    cmd("hvps 2,8 configure dac 3","OK accepted=1 id=3");
+    for (int i=0; i<4; ++i) transfer_data();
+    assert(!hvps_busy() && started==2 && frames[1][1]==0x320030 && frames[1][3]==0x320030);
+    cmd("hvps 2 status","OK id=3 result=failed frames=1 dac_known=0 error=HVPS_DAC_UNCONFIRMED"
+        " ec2_id=3 ec2_result=failed ec2_error=HVPS_DAC_UNCONFIRMED");
+    cmd("hvps 7 config","OK id=3 result=failed frames=1 dac_known=0 error=HVPS_DAC_UNCONFIRMED ec7_dac=unknown");
+    cmd("hvps 7 configure dac 7","ERR HVPS_NEED_ALL_DAC");
+    started=skip_frame=0;
+    cmd("hvps all configure dac 0","OK accepted=1 id=4");
+    for (int i=0; i<3; ++i) transfer_data();
+    cmd("hvps 9 config","OK id=4 result=sent frames=3 dac_known=1 error=none ec9_dac=0");
+    assert(started==3);
+    started=0;
+    puts("PASS: expander reads, DAC validation, grouping, snapshots, exclusion and recovery");
+}
+
 static void check_spi(const char *fault) {
     const char *test="diag hvps spi";
     uint32_t original[8];
@@ -257,12 +353,17 @@ static void check_spi(const char *fault) {
     assert(!started && !memcmp(original,hk,sizeof hk));
     cmd(test,"OK spi=pass exp_ready=1-0-1 exp_us=9 dac_ready=1-0-1 dac_us=25 restored=1");
     assert(started==2 && !memcmp(original,hk,sizeof hk));
+    const uint32_t expected[2][4]={{1,0x410000,0,0},{0,0,0,0}};
+    assert(!memcmp(frames,expected,sizeof expected));
     for (skip_frame=1; skip_frame<=2; skip_frame++) {
         started=0;
         cmd(test,skip_frame==1 ? "ERR HVPS_EXP_UNCONFIRMED" : "ERR HVPS_DAC_UNCONFIRMED");
         assert(started==skip_frame && !memcmp(original,hk,sizeof hk));
     }
     skip_frame=started=0;
+    check_expanders();
+    check_dac();
+    assert(!memcmp(original,hk,sizeof hk));
     if (!strcmp(fault,"restore")) {
         bad_restore=1;
         cmd(test,"ERR HVPS_SPI_RESTORE");
@@ -274,6 +375,8 @@ static void check_spi(const char *fault) {
     }
     unsigned writes=hv_writes;
     cmd(test,"ERR HVPS_SPI_LOCKED");
+    cmd("hvps all configure dac 0","ERR HVPS_SPI_LOCKED");
+    cmd("diag hvps expanders","ERR HVPS_SPI_LOCKED");
     assert(hv_writes==writes);
     printf("PASS: SPI both frames, READY, unconfirmed, %s fault and lockout\n",fault);
 }
@@ -538,7 +641,7 @@ int main(int argc, char **argv){
     check_hvps();
 #if ARAGATZ_HVPS_LAB
     assert(argc==2);
-    cmd("info","OK board=1 protocol=2 firmware=control-3.3-lab channels=1");
+    cmd("info","OK board=1 protocol=2 firmware=control-3.4-lab channels=1");
     check_spi(argv[1]);
     return 0;
 #else
@@ -550,7 +653,7 @@ int main(int argc, char **argv){
         return 0;
     }
     check_udp();
-    cmd("info","OK board=1 protocol=2 firmware=control-3.3 channels=1");
+    cmd("info","OK board=1 protocol=2 firmware=control-3.4 channels=1");
     cmd("capture 2 start x","ERR NO_DEVICE");
     cmd("diag hp0 1","OK");cmd("gen start","ERR BUSY");
     cmd("diag hvps axi","ERR BUSY");

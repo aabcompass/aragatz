@@ -189,6 +189,12 @@ int start_application(void)
 }
 int transfer_data(void)
 {
-    if(online) { service_channels(); pump(&ctl); pump(&data); log_service(); }
+    if (online) {
+        service_channels();
+#if ARAGATZ_HVPS_LAB
+        hvps_service();
+#endif
+        pump(&ctl); pump(&data); log_service();
+    }
     return 0;
 }

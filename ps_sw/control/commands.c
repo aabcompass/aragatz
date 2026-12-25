@@ -221,12 +221,24 @@ static const char *dispatch(unsigned n,char **a,char *out)
         }
         if (devices) APPEND(" capture_ops=config,configure,start,stop,trigger,status,stats,clear-errors,clear-stats gen_ops=config,configure,start,stop,pause,resume,status,stats,clear-stats");
 #if ARAGATZ_HVPS_LAB
-        if (devices) APPEND(" hvps_diag=read,axi,spi");
+        if (devices) APPEND(" hvps_diag=read,axi,spi,expanders hvps_ops=status,config,configure");
 #elif AR_HAVE_HVPS
         if (devices) APPEND(" hvps_diag=read,axi");
 #endif
         return NULL;
     }
+    if (n && IS(a[0],"hvps")) {
+#if ARAGATZ_HVPS_LAB
+        return hvps_command(n-1,a+1,out);
+#else
+        return "HVPS_LAB_ONLY";
+#endif
+    }
+#if ARAGATZ_HVPS_LAB
+    if (hvps_busy() && ((n>=3 && IS(a[0],"capture") && IS(a[2],"start")) ||
+                        (n>=2 && IS(a[0],"gen") && IS(a[1],"start")) ||
+                        (n>=3 && IS(a[0],"diag")))) return "BUSY";
+#endif
     if (n>=3 && IS(a[0],"capture")) {
         struct channel *c=channel(a[1]);
         return c ? capture(c,a[2],n-3,a+3,out) : "NO_DEVICE";
@@ -274,9 +286,9 @@ static const char *dispatch(unsigned n,char **a,char *out)
     if (n>=2 && IS(a[0],"diag") && IS(a[1],"hvps")) {
         if (n==2) return diag_hvps(0,out);
         if (n==3 && IS(a[2],"axi")) return diag_hvps(1,out);
-        if (n==3 && IS(a[2],"spi")) {
+        if (n==3 && (IS(a[2],"spi") || IS(a[2],"expanders"))) {
 #if ARAGATZ_HVPS_LAB
-            return diag_hvps_spi(out);
+            return IS(a[2],"spi") ? diag_hvps_spi(out) : diag_hvps_expanders(out);
 #else
             return "HVPS_LAB_ONLY";
 #endif
