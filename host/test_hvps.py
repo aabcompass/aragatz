@@ -61,12 +61,18 @@ class HvpsTest(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertEqual(json.loads(out)["exp1_iodir"], "0xff")
 
-    def test_dac_jobs(self):
+    def test_hvps_jobs(self):
         for args, wire, reply, key, value in (
             ("status --ec all", "all status", "id=1 result=sent frames=3", "result", "sent"),
             ("config --ec 4,1", "4,1 config", "ec4_dac=1 ec1_dac=2", "ec1_dac", "2"),
             ("configure --ec all --dac 0", "all configure dac 0", "accepted=1 id=1", "id", "1"),
             ("configure --dac 4095,0 --ec 4,1", "4,1 configure dac 4095,0", "accepted=1 id=2", "id", "2"),
+            ("configure --ec all --cathode 0", "all configure cathode 0", "accepted=1 id=3", "id", "3"),
+            ("configure --ec 9,4,1,2 --cathode 0,1,2,3", "9,4,1,2 configure cathode 0,1,2,3",
+             "accepted=1 id=4", "id", "4"),
+            ("configure --cathode 3 --ec 4,1 --dac 100,200", "4,1 configure dac 100,200 cathode 3",
+             "accepted=1 id=5", "id", "5"),
+            ("config --ec 9", "9 config", "ec9_cathode=2 cathode_known=1", "ec9_cathode", "2"),
         ):
             with self.subTest(args=args):
                 code, out, err = self.exchange(args.split(), f"hvps {wire}\n".encode(),
@@ -84,7 +90,10 @@ class HvpsTest(unittest.TestCase):
                    "--ec 1,2 --dac 0,4096", "--ec 1 --dac 0xff", "--ec 1 --dac -1",
                    "--ec 1 --dac 2,", "--ec 4,1 --dac 1,,2", "--ec 1 --dac ²",
                    "--ec 1 --dac 1 --dac 2", "--ec 1 --ec 2 --dac 3",
-                   "--ec 1 --da 1", "--ec 1", "--dac 0", "--ec all --cathode 1"]
+                   "--ec 1 --da 1", "--ec 1", "--dac 0", "--ec all --cathode 4",
+                   "--ec 1,2 --cathode 3,2,1", "--ec 1 --cathode -1", "--ec all --cathode 00",
+                   "--ec all --cathode 0 --cathode 1", "--ec all --dac 5 --cathode 1,",
+                   "--ec 9 --cathode 2 --dac 4096", "--ec all --ca 1"]
         for flags in invalid:
             with self.subTest(flags=flags):
                 result = subprocess.run([sys.executable, str(CLI), "--board", "127.0.0.1",

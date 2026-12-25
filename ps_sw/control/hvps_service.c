@@ -1,20 +1,31 @@
-/* Lab-only MAX5135 jobs. The TCP callback and transfer_data run serially.
+/* Lab-only DAC and manual cathode jobs. The TCP callback and transfer_data run serially.
  * No startup transactions, no power control, no assumptions about MISO. */
 #include "control.h"
 #if ARAGATZ_HVPS_LAB
 #include <stdio.h>
 #include <string.h>
 
-static struct {
-    unsigned id, mask, frames;
-    int pending, valid;
-    const char *error;
-    uint16_t sent[HVPS_ECS], next[HVPS_ECS];
-} job;
-static struct {
+enum { DAC = 1U, CATHODE = 2U, ALL_ECS = (1U<<HVPS_ECS)-1U };
+enum phase { IDLE, SEND_DAC, WRITE_CATHODE, CHECK_CATHODE };
+
+struct image {
+    uint16_t dac[HVPS_ECS];
+    uint32_t cathode;
+};
+struct result {
     unsigned id;
-    const char *error;
-} last[HVPS_ECS];
+    const char *state, *error;
+};
+static struct image saved;
+static unsigned valid;
+static struct result last[HVPS_ECS];
+static struct {
+    struct result result;
+    unsigned mask, fields, frames;
+    enum phase phase;
+    struct image next;
+    XTime written_at;
+} job;
 
 /* Decimal, comma-separated, no empty tokens, no truncation on overflow. */
 static unsigned numbers(const char *s, unsigned limit, unsigned digits, unsigned *out)
@@ -35,33 +46,72 @@ static unsigned numbers(const char *s, unsigned limit, unsigned digits, unsigned
 
 int hvps_busy(void)
 {
-    return job.pending;
+    return job.phase != IDLE;
 }
 
 static void snapshot(int config, const unsigned *ec, unsigned count, char *out)
 {
-    const char *state = job.pending ? "pending" : job.error ? "failed" : job.id ? "sent" : "idle";
-    unsigned known = job.valid && !job.pending;
-    snprintf(out, RESPONSE_SIZE, "OK id=%u result=%s frames=%u dac_known=%u error=%s",
-             job.id, state, job.frames, known, job.error ? job.error : "none");
+    const struct result *r = &job.result;
+    unsigned dac_known = !!(valid & DAC), cathode_known = !!(valid & CATHODE);
+    snprintf(out, RESPONSE_SIZE, "OK id=%u result=%s frames=%u dac_known=%u cathode_known=%u error=%s",
+             r->id, r->state ? r->state : "idle", job.frames, dac_known, cathode_known,
+             r->error ? r->error : "none");
     for (unsigned i=0; i<count; ++i) {
         unsigned num = ec[i], k = num-1;
         size_t used = strlen(out);
         if (config) {
-            if (known)
-                snprintf(out+used, RESPONSE_SIZE-used, " ec%u_dac=%u", num, (unsigned)job.sent[k]);
+            if (dac_known)
+                snprintf(out+used, RESPONSE_SIZE-used, " ec%u_dac=%u", num, (unsigned)saved.dac[k]);
             else
                 snprintf(out+used, RESPONSE_SIZE-used, " ec%u_dac=unknown", num);
         } else {
-            const char *result = !last[k].id ? "idle" : last[k].error ? "failed" :
-                                 job.pending && (job.mask & (1U<<k)) ? "pending" : "sent";
+            const struct result *entry = &last[k];
             snprintf(out+used, RESPONSE_SIZE-used,
                      " ec%u_id=%u ec%u_result=%s ec%u_error=%s"
                      " ec%u_hvon=unknown ec%u_hvok=unknown ec%u_age_ms=unknown",
-                     num, last[k].id, num, result, num, last[k].error ? last[k].error : "none",
-                     num, num, num);
+                     num, entry->id, num, entry->state ? entry->state : "idle",
+                     num, entry->error ? entry->error : "none", num, num, num);
         }
     }
+    if (config) for (unsigned i=0; i<count; ++i) {
+        unsigned num = ec[i], shift = 2U*(num-1);
+        size_t used = strlen(out);
+        if (cathode_known)
+            snprintf(out+used, RESPONSE_SIZE-used, " ec%u_cathode=%u", num,
+                     (unsigned)((saved.cathode >> shift) & 3U));
+        else
+            snprintf(out+used, RESPONSE_SIZE-used, " ec%u_cathode=unknown", num);
+    }
+}
+
+static void record(const char *state, const char *error)
+{
+    job.result.state = state;
+    job.result.error = error;
+    for (unsigned k=0; k<HVPS_ECS; ++k)
+        if (job.mask & (1U<<k)) last[k] = job.result;
+}
+
+static const char *prepare(struct image *next, unsigned *fields, const unsigned *ec,
+                           unsigned count, unsigned n, char **args)
+{
+    for (unsigned f=0; f<n; f+=2) {
+        int dac = !strcmp(args[f], "dac");
+        if (!dac && strcmp(args[f], "cathode")) return "SYNTAX";
+        unsigned field = dac ? DAC : CATHODE;
+        if (*fields & field) return "SYNTAX";
+        *fields |= field;
+        unsigned values[HVPS_ECS];
+        unsigned size = numbers(args[f+1], dac ? 4095 : 3, dac ? 4 : 1, values);
+        if (size != 1 && size != count) return dac ? "HVPS_DAC" : "HVPS_CATHODE";
+        for (unsigned i=0; i<count; ++i) {
+            unsigned k = ec[i]-1, shift = 2U*k;
+            unsigned value = values[size == 1 ? 0 : i];
+            if (dac) next->dac[k] = (uint16_t)value;
+            else next->cathode = (next->cathode & ~(3U<<shift)) | (value<<shift);
+        }
+    }
+    return NULL;
 }
 
 const char *hvps_command(unsigned n, char **args, char *out)
@@ -87,46 +137,75 @@ const char *hvps_command(unsigned n, char **args, char *out)
     }
     if (!strcmp(args[1], "on")) return "HVPS_ON_BLOCKED";
     if (!strcmp(args[1], "off")) return "HVPS_OFF_UNCONFIRMED";
-    if (n != 4 || strcmp(args[1], "configure") || strcmp(args[2], "dac")) return "SYNTAX";
-    unsigned values[HVPS_ECS];
-    unsigned size = numbers(args[3], 4095, 4, values);
-    if (size != 1 && size != count) return "HVPS_DAC";
-    if (job.pending) return "BUSY";
-    if (!job.valid && count != HVPS_ECS) return "HVPS_NEED_ALL_DAC";
-    const char *error = hvps_lab_ready();
-    if (error) return error;
+    if ((n != 4 && n != 6) || strcmp(args[1], "configure")) return "SYNTAX";
 
-    memcpy(job.next, job.sent, sizeof job.next);
-    if (!++job.id) ++job.id;
-    job.mask = mask;
-    job.frames = 0;
-    job.error = NULL;
-    for (unsigned i=0; i<count; ++i) {
-        unsigned k = ec[i]-1;
-        job.next[k] = (uint16_t)values[size == 1 ? 0 : i];
-        last[k].id = job.id;
-        last[k].error = NULL;
+    struct image next = saved;
+    unsigned fields = 0;
+    const char *error = prepare(&next, &fields, ec, count, n-2, args+2);
+    if (error) return error;
+    if (hvps_busy()) return "BUSY";
+    if (mask != ALL_ECS) {
+        if (fields & ~valid & DAC) return "HVPS_NEED_ALL_DAC";
+        if (fields & ~valid & CATHODE) return "HVPS_NEED_ALL_CATHODE";
     }
-    job.pending = 1;
-    snprintf(out, RESPONSE_SIZE, "OK accepted=1 id=%u", job.id);
+    error = hvps_lab_ready();
+    if (error) return error;
+    if (fields & CATHODE) {
+        error = hvps_cathode_ready(mask == ALL_ECS ? NULL : &saved.cathode);
+        if (error) {
+            valid &= ~CATHODE;
+            return error;
+        }
+    }
+
+    job.next = next;
+    if (!++job.result.id) ++job.result.id;
+    job.mask = mask;
+    job.fields = fields;
+    job.frames = 0;
+    job.phase = fields & DAC ? SEND_DAC : WRITE_CATHODE;
+    valid &= ~fields;
+    record("pending", NULL);
+    snprintf(out, RESPONSE_SIZE, "OK accepted=1 id=%u", job.result.id);
     return NULL;
 }
 
 void hvps_service(void)
 {
-    if (!job.pending) return;
-    /* At most one bounded 72-bit frame per pass. A failure can leave any
-     * subset on the wire. Never retry or use a partial image as a baseline. */
-    job.error = hvps_dac_frame(job.frames, job.next);
-    if (job.error) {
-        job.valid = 0;
-        for (unsigned k=0; k<HVPS_ECS; ++k)
-            if (job.mask & (1U<<k)) last[k].error = job.error;
-    } else {
+    /* A combined job validates both fields first, then finishes the DAC
+     * frames before touching TRANSMIT. No retry or simulated rollback. */
+    const char *error = NULL;
+    switch (job.phase) {
+    case IDLE:
+        return;
+    case SEND_DAC:
+        error = hvps_dac_frame(job.frames, job.next.dac);
+        if (error) break;
         if (++job.frames < 3) return;
-        memcpy(job.sent, job.next, sizeof job.sent);
-        job.valid = 1;
+        memcpy(saved.dac, job.next.dac, sizeof saved.dac);
+        valid |= DAC;
+        if (job.fields & CATHODE) {
+            job.phase = WRITE_CATHODE;
+            return;
+        }
+        break;
+    case WRITE_CATHODE:
+        error = hvps_cathode_write(job.next.cathode, job.mask == ALL_ECS ? NULL : &saved.cathode);
+        if (error) break;
+        job.written_at = now_ticks();
+        job.phase = CHECK_CATHODE;
+        return;
+    case CHECK_CATHODE:
+        /* Leave four nominal 2.5 us GTUs before rechecking the AXI image.
+         * This spacing is not an acknowledgement from the serial output. */
+        if (now_ticks()-job.written_at < (COUNTS_PER_SECOND+99999ULL)/100000ULL) return;
+        error = hvps_cathode_ready(&job.next.cathode);
+        if (error) break;
+        saved.cathode = job.next.cathode;
+        valid |= CATHODE;
+        break;
     }
-    job.pending = 0;
+    record(error ? "failed" : (job.fields & CATHODE) ? "written" : "sent", error);
+    job.phase = IDLE;
 }
 #endif

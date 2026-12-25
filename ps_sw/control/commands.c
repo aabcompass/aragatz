@@ -221,7 +221,7 @@ static const char *dispatch(unsigned n,char **a,char *out)
         }
         if (devices) APPEND(" capture_ops=config,configure,start,stop,trigger,status,stats,clear-errors,clear-stats gen_ops=config,configure,start,stop,pause,resume,status,stats,clear-stats");
 #if ARAGATZ_HVPS_LAB
-        if (devices) APPEND(" hvps_diag=read,axi,spi,expanders hvps_ops=status,config,configure");
+        if (devices) APPEND(" hvps_diag=read,axi,spi,expanders hvps_ops=status,config,configure hvps_fields=dac,cathode");
 #elif AR_HAVE_HVPS
         if (devices) APPEND(" hvps_diag=read,axi");
 #endif

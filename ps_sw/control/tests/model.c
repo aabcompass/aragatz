@@ -68,6 +68,9 @@ void Xil_DCacheFlushRange(INTPTR addr, uint32_t n)
 void Xil_DCacheInvalidateRange(INTPTR addr,uint32_t n){assert(addr>=FIRST_POOL&&n%128==0);invalidates++;}
 #if AR_HAVE_HVPS
 static uint32_t cath_scratch, hk_scratch;
+static uint32_t cath[13] = {
+    [0]=0xfffc0000U, [1]=0xfffffffeU, [2]=0xfffffffcU, [6]=0xffffffe3U, [12]=0xffff0123U
+};
 static unsigned hv_reads, hv_writes, fail_write;
 #endif
 #if ARAGATZ_HVPS_LAB
@@ -76,6 +79,8 @@ static unsigned hv_reads, hv_writes, fail_write;
 static uint32_t hk[8] = {0, 0, 0xfffffffeU, 0, 0x1234, 0, 0x56, 0x78};
 static unsigned started, remaining, skip_frame, stuck_frame, bad_setup, bad_restore;
 static uint32_t frames[6][4];
+static unsigned cath_writes, cath_offset[8], cath_fail;
+static uint32_t cath_value[8];
 static uint32_t spi_read(unsigned offset) {
     if (offset==20) {
         assert(!remaining && (hk[2]&1) && started);
@@ -117,9 +122,8 @@ uint32_t Xil_In32(UINTPTR a) {
         if (a>=0x43c20000 && a<0x43c20020) return spi_read(a-0x43c20000);
 #endif
         switch (a) {
-        case 0x43c00004: return 0xfffffffeU;
-        case 0x43c00018: return 0xffffffe3U;
-        case 0x43c00030: return 0xffff0123U;
+        case 0x43c00000: case 0x43c00004: case 0x43c00008:
+        case 0x43c00018: case 0x43c00030: return cath[(a-0x43c00000)/4];
         case 0x43c0003c: return cath_scratch;
         case 0x43c20004: return 0xffffffffU;
         case 0x43c20008: return 0xfffffffeU;
@@ -159,6 +163,17 @@ void Xil_Out32(UINTPTR a,uint32_t value) {
 #if AR_HAVE_HVPS
     if (a >= 0x43c00000 && a < 0x43c30000) {
 #if ARAGATZ_HVPS_LAB
+        if (a<0x43c00034) {
+            unsigned off = a-0x43c00000;
+            assert(off==0 || off==8 || off==24 || off==48);
+            assert(!(cath[1]&1) && cath_writes<8);
+            if (off==8) assert(!(value&2));
+            ++hv_writes;
+            cath_offset[cath_writes]=off;
+            cath_value[cath_writes++]=value;
+            if (cath_writes!=cath_fail) cath[off/4]=value;
+            return;
+        }
         if (a>=0x43c20000 && a<0x43c20020) {
             ++hv_writes;
             spi_write(a-0x43c20000,value);
@@ -220,6 +235,7 @@ static void check_hvps(void) {
     cmd("diag hvps expanders","ERR HVPS_LAB_ONLY");
     cmd("hvps all configure dac 0","ERR HVPS_LAB_ONLY");
     cmd("hvps 1 status","ERR HVPS_LAB_ONLY");
+    cmd("hvps all configure cathode 0","ERR HVPS_LAB_ONLY");
 #endif
 #if AR_HAVE_HVPS
     cmd("devices","OK ");
@@ -228,8 +244,8 @@ static void check_hvps(void) {
     cmd("reg write hvps START 1","ERR NO_DEVICE");
     assert(!hv_reads && !hv_writes);
     cmd("diag hvps","OK cath_base=0x43c00000 hk_base=0x43c20000 ready=1 spi_target=dac"
-        " intr_level=0 adcv=0 gtu_width=3 divider=291 hvon=unknown hvok=unknown");
-    assert(hv_reads==6 && !hv_writes);
+        " intr_level=0 adcv=0 gtu_width=3 divider=291 hvon=unknown hvok=unknown cathode_word=0x00000 transmit=0");
+    assert(hv_reads==8 && !hv_writes);
     cath_scratch = 0x12345678;
     hk_scratch = 0xdeadbeef;
     char line[]="diag hvps axi", out[RESPONSE_SIZE];
@@ -268,12 +284,12 @@ static void check_expanders(void) {
 
 static void check_dac(void) {
     unsigned reads=hv_reads, writes=hv_writes;
-    cmd("hvps 4,1 config","OK id=0 result=idle frames=0 dac_known=0 error=none ec4_dac=unknown ec1_dac=unknown");
-    cmd("hvps 1 status","OK id=0 result=idle frames=0 dac_known=0 error=none ec1_id=0 ec1_result=idle"
+    cmd("hvps 4,1 config","OK id=0 result=idle frames=0 dac_known=0 cathode_known=0 error=none ec4_dac=unknown ec1_dac=unknown");
+    cmd("hvps 1 status","OK id=0 result=idle frames=0 dac_known=0 cathode_known=0 error=none ec1_id=0 ec1_result=idle"
         " ec1_error=none ec1_hvon=unknown ec1_hvok=unknown ec1_age_ms=unknown");
     cmd("hvps all on","ERR HVPS_ON_BLOCKED");
     cmd("hvps 2 off","ERR HVPS_OFF_UNCONFIRMED");
-    cmd("hvps all configure cathode 0","ERR SYNTAX");
+    cmd("hvps all configure cathode 0 cathode 2","ERR SYNTAX");
     cmd("hvps all configure dac 1 dac 2","ERR SYNTAX");
     cmd("hvps 1,1 configure dac 1","ERR HVPS_EC");
     cmd("hvps 0 configure dac 1","ERR HVPS_EC");
@@ -303,7 +319,7 @@ static void check_dac(void) {
     transfer_data();
     assert(started==1 && hvps_busy());
     reads=hv_reads; writes=hv_writes;
-    cmd("hvps 4 status","OK id=1 result=pending frames=1 dac_known=0 error=none ec4_id=1 ec4_result=pending");
+    cmd("hvps 4 status","OK id=1 result=pending frames=1 dac_known=0 cathode_known=0 error=none ec4_id=1 ec4_result=pending");
     assert(hv_reads==reads && hv_writes==writes);
     transfer_data(); assert(started==2 && hvps_busy());
     transfer_data(); assert(started==3 && !hvps_busy());
@@ -311,7 +327,7 @@ static void check_dac(void) {
                                {0,0x320020,0x320050,0x320080},
                                {0,0x340030,0x340060,0x340090}};
     assert(!memcmp(frames,full,sizeof full));
-    cmd("hvps all config","OK id=1 result=sent frames=3 dac_known=1 error=none"
+    cmd("hvps all config","OK id=1 result=sent frames=3 dac_known=1 cathode_known=0 error=none"
         " ec1_dac=1 ec2_dac=2 ec3_dac=3 ec4_dac=4 ec5_dac=5 ec6_dac=6 ec7_dac=7 ec8_dac=8 ec9_dac=9");
     started=0;
     cmd("hvps 4,1 configure dac 4095,0","OK accepted=1 id=2");
@@ -319,23 +335,143 @@ static void check_dac(void) {
     assert(started==3 && !frames[0][0] && frames[0][1]==0x310000 &&
            frames[0][2]==0x31fff0 && frames[0][3]==0x310070);
     assert(!memcmp(frames+1,full+1,2*sizeof full[0]));
-    cmd("hvps 1,4,7 config","OK id=2 result=sent frames=3 dac_known=1 error=none ec1_dac=0 ec4_dac=4095 ec7_dac=7");
-    cmd("hvps 7 status","OK id=2 result=sent frames=3 dac_known=1 error=none ec7_id=1 ec7_result=sent");
+    cmd("hvps 1,4,7 config","OK id=2 result=sent frames=3 dac_known=1 cathode_known=0 error=none ec1_dac=0 ec4_dac=4095 ec7_dac=7");
+    cmd("hvps 7 status","OK id=2 result=sent frames=3 dac_known=1 cathode_known=0 error=none ec7_id=1 ec7_result=sent");
     started=0; skip_frame=2;
     cmd("hvps 2,8 configure dac 3","OK accepted=1 id=3");
     for (int i=0; i<4; ++i) transfer_data();
     assert(!hvps_busy() && started==2 && frames[1][1]==0x320030 && frames[1][3]==0x320030);
-    cmd("hvps 2 status","OK id=3 result=failed frames=1 dac_known=0 error=HVPS_DAC_UNCONFIRMED"
+    cmd("hvps 2 status","OK id=3 result=failed frames=1 dac_known=0 cathode_known=0 error=HVPS_DAC_UNCONFIRMED"
         " ec2_id=3 ec2_result=failed ec2_error=HVPS_DAC_UNCONFIRMED");
-    cmd("hvps 7 config","OK id=3 result=failed frames=1 dac_known=0 error=HVPS_DAC_UNCONFIRMED ec7_dac=unknown");
+    cmd("hvps 7 config","OK id=3 result=failed frames=1 dac_known=0 cathode_known=0 error=HVPS_DAC_UNCONFIRMED ec7_dac=unknown");
     cmd("hvps 7 configure dac 7","ERR HVPS_NEED_ALL_DAC");
     started=skip_frame=0;
     cmd("hvps all configure dac 0","OK accepted=1 id=4");
     for (int i=0; i<3; ++i) transfer_data();
-    cmd("hvps 9 config","OK id=4 result=sent frames=3 dac_known=1 error=none ec9_dac=0");
+    cmd("hvps 9 config","OK id=4 result=sent frames=3 dac_known=1 cathode_known=0 error=none ec9_dac=0");
     assert(started==3);
     started=0;
     puts("PASS: expander reads, DAC validation, grouping, snapshots, exclusion and recovery");
+}
+
+static void finish_hvps(void) {
+    for (unsigned i=0; i<24 && hvps_busy(); ++i) transfer_data();
+    assert(!hvps_busy());
+}
+
+static void check_cathode(void) {
+    unsigned reads=hv_reads, writes=hv_writes;
+    cmd("hvps 1 configure cathode 1","ERR HVPS_NEED_ALL_CATHODE");
+    cmd("hvps 1 configure dac 50 cathode 2","ERR HVPS_NEED_ALL_CATHODE");
+    cmd("hvps all configure dac 50 cathode 0,1,2,3,2,3,2,1,4","ERR HVPS_CATHODE");
+    cmd("hvps all configure cathode 3 dac 4096","ERR HVPS_DAC");
+    cmd("hvps all configure cathode 1,2","ERR HVPS_CATHODE");
+    cmd("hvps all configure cathode 00","ERR HVPS_CATHODE");
+    cmd("hvps all configure cathode -1","ERR HVPS_CATHODE");
+    cmd("hvps all configure cathode 1 dac","ERR SYNTAX");
+    assert(hv_reads==reads && hv_writes==writes);
+    cmd("hvps all configure cathode 1","ERR HVPS_CATHODE_TIMING");
+    cath[6]=0xffffffe0U; cath[12]=0xffff0000U;
+    cath[1]|=1; cmd("hvps all configure dac 1 cathode 0","ERR HVPS_ADCV_ACTIVE"); cath[1]&=~1U;
+    cath[2]|=2; cmd("hvps all configure cathode 2","ERR HVPS_CATHODE_BUSY"); cath[2]&=~2U;
+    cath[2]|=1; cmd("hvps all configure cathode 2","ERR HVPS_CATHODE_BUSY"); cath[2]&=~1U;
+    GREG(GEN_STATUS)=1; cmd("hvps all configure cathode 2","ERR BUSY"); GREG(GEN_STATUS)=0;
+    cmd("hvps all configure cathode 0,1,2,3,0,1,2,3,1","OK accepted=1 id=5");
+    assert(hv_writes==writes && !started);
+    transfer_data();
+    assert(hvps_busy() && !started && cath_writes==5);
+    const unsigned offsets[]={24,0,8,8,48};
+    const uint32_t expected[]={0xffffffe3U,0xfffde4e4U,0xfffffffdU,0xfffffffcU,0xffff0009U};
+    assert(!memcmp(cath_offset,offsets,sizeof offsets) && !memcmp(cath_value,expected,sizeof expected));
+    cmd("hvps all configure dac 0","ERR BUSY");
+    cmd("hvps 1 status","OK id=5 result=pending frames=0 dac_known=1 cathode_known=0");
+    for (unsigned i=0; i<9; ++i) transfer_data();
+    assert(hvps_busy());
+    finish_hvps();
+    reads=hv_reads; writes=hv_writes;
+    cmd("hvps 9,4,1 config","OK id=5 result=written frames=0 dac_known=1 cathode_known=1 error=none"
+        " ec9_dac=0 ec4_dac=0 ec1_dac=0 ec9_cathode=1 ec4_cathode=3 ec1_cathode=0");
+    assert(hv_reads==reads && hv_writes==writes);
+    cmd("diag hvps","OK cath_base=0x43c00000 hk_base=0x43c20000 ready=1 spi_target=dac"
+        " intr_level=0 adcv=0 gtu_width=3 divider=9 hvon=unknown hvok=unknown cathode_word=0x1e4e4 transmit=0");
+    cath_writes=0;
+    cmd("hvps 9,4,1 configure cathode 2,0,3","OK accepted=1 id=6");
+    finish_hvps();
+    assert(!started && cath_writes==3 && cath_offset[0]==0 && cath[0]==0xfffee427U);
+    cmd("hvps 4 status","OK id=6 result=written frames=0 dac_known=1 cathode_known=1 error=none"
+        " ec4_id=6 ec4_result=written");
+    cath_writes=0;
+    cmd("hvps 4,1 configure cathode 3,0 dac 100,200","OK accepted=1 id=7");
+    for (int i=0; i<3; ++i) transfer_data();
+    assert(started==3 && !cath_writes && hvps_busy());
+    finish_hvps();
+    assert(cath[0]==0xfffee4e4U && cath_writes==3);
+    cmd("hvps 1,4 config","OK id=7 result=written frames=3 dac_known=1 cathode_known=1 error=none"
+        " ec1_dac=200 ec4_dac=100 ec1_cathode=0 ec4_cathode=3");
+    started=cath_writes=0;
+    cath[0]^=1;
+    cmd("hvps 7 configure dac 1 cathode 1","ERR HVPS_CATHODE_CHANGED");
+    cmd("hvps 7 configure cathode 1","ERR HVPS_NEED_ALL_CATHODE");
+    assert(!started && !cath_writes);
+
+    /* A DAC failure must never trigger the cathode write. */
+    skip_frame=2;
+    cmd("hvps all configure dac 0 cathode 0","OK accepted=1 id=8");
+    finish_hvps();
+    assert(started==2 && !cath_writes);
+    started=skip_frame=0;
+    /* If the cathode readback fails after the DAC transfer, retain the
+     * known DAC values and withhold the unverified cathode image. */
+    cath_fail=2;
+    cmd("hvps all configure dac 1 cathode 0","OK accepted=1 id=9");
+    finish_hvps();
+    assert(started==3 && cath_writes==3 && !(cath[2]&1));
+    cmd("hvps 1 config","OK id=9 result=failed frames=3 dac_known=1 cathode_known=0"
+        " error=HVPS_CATHODE_TRANSMIT ec1_dac=1 ec1_cathode=unknown");
+    started=cath_writes=cath_fail=0;
+    cmd("hvps all configure cathode 3","OK accepted=1 id=10");
+    transfer_data();
+    assert(cath[0]==0xffffffffU);
+    cath[0]^=1; finish_hvps();
+    cmd("hvps 1 status","OK id=10 result=failed frames=0 dac_known=1 cathode_known=0 error=HVPS_CATHODE_CHANGED");
+    cath_writes=0;
+    cmd("hvps all configure cathode 0","OK accepted=1 id=11");
+    finish_hvps();
+    assert(cath[0]==0xfffc0000U && cath[12]==0xffff0009U && !started);
+    cmd("hvps 1 config","OK id=11 result=written frames=0 dac_known=1 cathode_known=1 error=none"
+        " ec1_dac=1 ec1_cathode=0");
+    puts("PASS: manual cathode words, guarded GTU start, transport failures and combined jobs");
+}
+
+static void check_cathode_start(void) {
+    cath[6]=0; cath[12]=0;
+    cmd("hvps 1 configure cathode 1","ERR HVPS_NEED_ALL_CATHODE");
+    cmd("hvps all configure cathode 0,1,2,3,0,1,2,3,1","OK accepted=1 id=1");
+    finish_hvps();
+    cmd("hvps 1 status","OK id=1 result=written frames=0 dac_known=0 cathode_known=1 error=none");
+    cmd("hvps 9,4,1 configure cathode 2,0,3","OK accepted=1 id=2");
+    finish_hvps();
+    assert(!started && cath_writes==8 && cath[6]==3 && cath[12]==9 && (cath[0]&0x3ffff)==0x2e427);
+    cmd("hvps 1 configure dac 1","ERR HVPS_NEED_ALL_DAC");
+
+    /* Drop one AXI write at a time in the stopped profile. */
+    const char *errors[]={"", "WIDTH", "DATA", "TRANSMIT", "RELEASE", "DIVIDER"};
+    for (cath_fail=1; cath_fail<=5; ++cath_fail) {
+        cath_writes=0;
+        cath[0]=cath[2]=cath[6]=cath[12]=0;
+        cmd("hvps all configure cathode 1","OK accepted=1");
+        finish_hvps();
+        char line[]="hvps 1 status", out[RESPONSE_SIZE], expected[80];
+        command(line,out);
+        snprintf(expected,sizeof expected,"cathode_known=0 error=HVPS_CATHODE_%s",errors[cath_fail]);
+        assert(strstr(out,"result=failed") && strstr(out,expected));
+        assert(!started && !cath[12]);
+        if (cath_fail==4) {
+            assert(cath[2]==1);
+            cmd("hvps all configure cathode 1","ERR HVPS_CATHODE_BUSY");
+        } else assert(!cath[2]);
+    }
+    puts("PASS: cathode-only startup and failure of each of the five AXI writes");
 }
 
 static void check_spi(const char *fault) {
@@ -363,6 +499,7 @@ static void check_spi(const char *fault) {
     skip_frame=started=0;
     check_expanders();
     check_dac();
+    check_cathode();
     assert(!memcmp(original,hk,sizeof hk));
     if (!strcmp(fault,"restore")) {
         bad_restore=1;
@@ -641,8 +778,9 @@ int main(int argc, char **argv){
     check_hvps();
 #if ARAGATZ_HVPS_LAB
     assert(argc==2);
-    cmd("info","OK board=1 protocol=2 firmware=control-3.4-lab channels=1");
-    check_spi(argv[1]);
+    cmd("info","OK board=1 protocol=2 firmware=control-3.5-lab channels=1");
+    if (!strcmp(argv[1],"cathode")) check_cathode_start();
+    else check_spi(argv[1]);
     return 0;
 #else
     (void)argc;
@@ -653,7 +791,7 @@ int main(int argc, char **argv){
         return 0;
     }
     check_udp();
-    cmd("info","OK board=1 protocol=2 firmware=control-3.4 channels=1");
+    cmd("info","OK board=1 protocol=2 firmware=control-3.5 channels=1");
     cmd("capture 2 start x","ERR NO_DEVICE");
     cmd("diag hp0 1","OK");cmd("gen start","ERR BUSY");
     cmd("diag hvps axi","ERR BUSY");

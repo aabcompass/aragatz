@@ -17,7 +17,7 @@ class ModelTest(unittest.TestCase):
     def test_three_channels(self):
         self.run_controller(3)
 
-    def test_spi_lab(self):
+    def test_hvps_lab(self):
         self.run_controller(1, lab=True)
 
     def run_controller(self, channels, lab=False):
@@ -41,5 +41,5 @@ class ModelTest(unittest.TestCase):
                 "-Wl,--defsym,__aragatz_capture_base=0x10000000,"
                 f"--defsym,__aragatz_capture_limit={((1 + channels) << 28):#x}",
                 "-o", str(exe)], check=True)
-            for args in ([["exp"], ["dac"], ["restore"]] if lab else [[]]):
+            for args in ([["exp"], ["dac"], ["restore"], ["cathode"]] if lab else [[]]):
                 subprocess.run([str(exe), *args], check=True, timeout=10)

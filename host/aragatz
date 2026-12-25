@@ -299,22 +299,25 @@ control-2.1 or later.""")
 
 
 def hvps_commands(groups):
-    group = command(groups, "hvps", "Inspect lab HVPS jobs and send DAC codes.",
+    group = command(groups, "hvps", "Inspect lab HVPS jobs and set DAC or manual cathode codes.",
                     "Lab board only. Disconnect the HV module. No power control or voltage readback.")
     ops = subcommands(group)
     for name, summary in (
         ("status", "Read the last job and per-EC results from PS memory."),
-        ("config", "Read the last complete DAC image from PS memory."),
-        ("configure", "Send three DAC write frames. Physically disconnect the HV module first."),
+        ("config", "Read the DAC and manual cathode images from PS memory."),
+        ("configure", "Write DAC or cathode codes. Physically disconnect the HV module first."),
     ):
         parser = command(ops, name, summary)
         parser.allow_abbrev = False
         parser.add_argument("--ec", action="append", required=True, metavar="EC",
                             help="all or a comma-separated list of distinct EC numbers (1..9).")
         if name == "configure":
-            parser.add_argument("--dac", action="append", required=True, metavar="CODE",
+            parser.add_argument("--dac", action="append", metavar="CODE",
                                 help="Decimal 0..4095, one value or one per EC in order. "
                                      "Select all nine ECs after boot or failure. Check status by ID.")
+            parser.add_argument("--cathode", action="append", metavar="CODE",
+                                help="Manual 0..3, one code or one per EC. First select all nine. "
+                                     "Starts continuous cathode GTU with divider 9 and width 3.")
 
 
 def validate_hvps(parser, args):
@@ -329,15 +332,22 @@ def validate_hvps(parser, args):
         parser.error("--ec requires all or distinct EC numbers from 1 to 9")
     else:
         count = len(selection)
-    if args.op == "configure":
-        if len(args.dac) != 1:
-            parser.error("specify --dac once")
-        args.dac = args.dac[0]
-        codes = args.dac.split(",")
+    if args.op != "configure":
+        return
+    if not (args.dac or args.cathode):
+        parser.error("specify --dac, --cathode or both")
+    for field, limit in (("dac", 4095), ("cathode", 3)):
+        values = getattr(args, field)
+        if values is None:
+            continue
+        if len(values) != 1:
+            parser.error(f"specify --{field} once")
+        codes = values[0].split(",")
         if len(codes) not in (1, count) or any(
-                not code.isascii() or not code.isdecimal() or len(code) > 4 or int(code) > 4095
-                for code in codes):
-            parser.error("--dac requires one decimal code 0..4095 or one code per selected EC")
+                not code.isascii() or not code.isdecimal() or len(code) > len(str(limit))
+                or int(code) > limit for code in codes):
+            parser.error(f"--{field} requires one decimal code 0..{limit} or one per selected EC")
+        setattr(args, field, values[0])
 
 
 def build_parser():
@@ -410,7 +420,12 @@ def execute(args):
     group, op = args.group,getattr(args,"op",None)
     if op is None: return call(group)
     if group == "hvps":
-        tail = ("dac", args.dac) if op == "configure" else ()
+        tail = []
+        if op == "configure":
+            for field in ("dac", "cathode"):
+                value = getattr(args, field)
+                if value is not None:
+                    tail.extend((field, value))
         return call(group, args.ec, op, *tail)
     if group == "reg":
         tail = [getattr(args,k) for k in ("register","value") if hasattr(args,k)]

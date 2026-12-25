@@ -12,9 +12,9 @@
 #if !AR_HAVE_HVPS
 #error "HVPS lab diagnostics require an XSA and BSP with both HVPS windows"
 #endif
-#define CONTROL_VERSION "3.4-lab"
+#define CONTROL_VERSION "3.5-lab"
 #else
-#define CONTROL_VERSION "3.4"
+#define CONTROL_VERSION "3.5"
 #endif
 #define POOL_SIZE 0x10000000U
 #define MAX_BANK_BYTES (POOL_SIZE / 2U)
@@ -91,6 +91,8 @@ const char *diag_hvps_spi(char *out);
 const char *diag_hvps_expanders(char *out);
 const char *hvps_lab_ready(void);
 const char *hvps_dac_frame(unsigned row, const uint16_t dac[HVPS_ECS]);
+const char *hvps_cathode_ready(const uint32_t *previous);
+const char *hvps_cathode_write(uint32_t word, const uint32_t *previous);
 const char *hvps_command(unsigned n, char **args, char *out);
 int hvps_busy(void);
 void hvps_service(void);

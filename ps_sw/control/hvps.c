@@ -1,5 +1,6 @@
 /* HVPS diagnostics for the legacy Module References. No startup code or IRQ
- * changes. Only the lab ELF can issue SPI frames. See docs/hvps.md. */
+ * changes. Only the lab ELF can issue SPI frames or load manual cathode
+ * codes. See docs/hvps.md. */
 #include "control.h"
 #include <stdio.h>
 
@@ -7,7 +8,8 @@
 #define CATH_BASE XPAR_AXI_CATHODE_CTRL_BD_0_BASEADDR
 #define HK_BASE   XPAR_HV_HK_BD_0_BASEADDR
 enum {
-    CATH_ADCV = 0x04, CATH_GTU_WIDTH = 0x18, CATH_DIVIDER = 0x30,
+    CATH_SW = 0x00, CATH_ADCV = 0x04, CATH_CTRL = 0x08,
+    CATH_GTU_WIDTH = 0x18, CATH_DIVIDER = 0x30, CATH_MASK = 0x3ffffU,
     HK_START = 0x00, HK_READY = 0x04, HK_EXP_NOT_DAC = 0x08, HK_INTR_LEVEL = 0x0c,
     HK_DATA1 = 0x10, HK_DATAOUT = 0x14, HK_DATA2 = 0x18, HK_DATA3 = 0x1c
 };
@@ -162,6 +164,53 @@ const char *hvps_dac_frame(unsigned row, const uint16_t dac[HVPS_ECS])
     error = spi_frame(&s, 0, data, NULL);
     return spi_end(&s, error);
 }
+
+/* Manual profile from hv_cath at 200 MHz. HV_v2 has no AXI done bit.
+ * The divider runs continuously after the first explicit full load. */
+enum { MANUAL_WIDTH = 3, MANUAL_DIVIDER = 9 };
+
+const char *hvps_cathode_ready(const uint32_t *previous)
+{
+    if (Xil_In32(CATH_BASE + CATH_ADCV) & 1U) return "HVPS_ADCV_ACTIVE";
+    if (Xil_In32(CATH_BASE + CATH_CTRL) & 3U) return "HVPS_CATHODE_BUSY";
+    unsigned width = Xil_In32(CATH_BASE + CATH_GTU_WIDTH) & 31U;
+    unsigned divider = Xil_In32(CATH_BASE + CATH_DIVIDER) & 0xffffU;
+    if (previous && (!divider || (Xil_In32(CATH_BASE + CATH_SW) & CATH_MASK) != *previous))
+        return "HVPS_CATHODE_CHANGED";
+    if (!divider && !width) return NULL;
+    if (width != MANUAL_WIDTH || (divider && divider != MANUAL_DIVIDER))
+        return "HVPS_CATHODE_TIMING";
+    return NULL;
+}
+
+static int cathode_set(unsigned offset, uint32_t mask, uint32_t value)
+{
+    UINTPTR addr = CATH_BASE + offset;
+    uint32_t next = (Xil_In32(addr) & ~mask) | value;
+    Xil_Out32(addr, next);
+    return Xil_In32(addr) == next;
+}
+
+const char *hvps_cathode_write(uint32_t word, const uint32_t *previous)
+{
+    if (word & ~CATH_MASK) return "RANGE";
+    const char *error = hvps_lab_ready();
+    if (!error) error = hvps_cathode_ready(previous);
+    if (error) return error;
+    int stopped = !(Xil_In32(CATH_BASE + CATH_DIVIDER) & 0xffffU);
+    if (stopped && !cathode_set(CATH_GTU_WIDTH, 31U, MANUAL_WIDTH))
+        return "HVPS_CATHODE_WIDTH";
+    if (!cathode_set(CATH_SW, CATH_MASK, word)) return "HVPS_CATHODE_DATA";
+
+    /* Capture of command_in_1 uses PDM_CLK even when the divider is zero.
+     * Clear TRANSMIT even on failed readback. Never pulse ADCV reset. */
+    int high = cathode_set(CATH_CTRL, 1U, 1U);
+    if (!cathode_set(CATH_CTRL, 1U, 0U)) return "HVPS_CATHODE_RELEASE";
+    if (!high) return "HVPS_CATHODE_TRANSMIT";
+    if (stopped && !cathode_set(CATH_DIVIDER, 0xffffU, MANUAL_DIVIDER))
+        return "HVPS_CATHODE_DIVIDER";
+    return NULL;
+}
 #endif
 
 /* slv_reg15 and slv_reg31 are independent, unused 32-bit storage in
@@ -208,11 +257,14 @@ const char *diag_hvps(int test_axi, char *out)
     unsigned adcv = Xil_In32(CATH_BASE + CATH_ADCV) & 1U;
     unsigned width = Xil_In32(CATH_BASE + CATH_GTU_WIDTH) & 0x1fU;
     unsigned divider = Xil_In32(CATH_BASE + CATH_DIVIDER) & 0xffffU;
+    unsigned word = Xil_In32(CATH_BASE + CATH_SW) & CATH_MASK;
+    unsigned transmit = Xil_In32(CATH_BASE + CATH_CTRL) & 1U;
     snprintf(out, RESPONSE_SIZE,
              "OK cath_base=0x%08x hk_base=0x%08x ready=%u spi_target=%s intr_level=%u"
-             " adcv=%u gtu_width=%u divider=%u hvon=unknown hvok=unknown%s",
+             " adcv=%u gtu_width=%u divider=%u hvon=unknown hvok=unknown"
+             " cathode_word=0x%05x transmit=%u%s",
              (unsigned)CATH_BASE, (unsigned)HK_BASE, ready, exp ? "exp" : "dac",
-             intr, adcv, width, divider, test_axi ? " axi=pass restored=1" : "");
+             intr, adcv, width, divider, word, transmit, test_axi ? " axi=pass restored=1" : "");
     return NULL;
 }
 #else

@@ -32,7 +32,7 @@ if [[ $mode == control || $mode == hvps_lab ]]; then
     flags+=(-Wl,--wrap=outbyte)
     if [[ $mode == hvps_lab ]]; then
         flags+=(-DARAGATZ_HVPS_LAB=1)
-        echo "HVPS SPI lab build. Use only with the HV module disconnected."
+        echo "HVPS SPI and manual cathode lab build. Use only with the HV module disconnected."
     fi
 elif [[ $mode == hw-tests ]]; then
     app="$root/ps_sw/baremetal"

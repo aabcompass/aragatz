@@ -21,7 +21,7 @@ set root [file dirname [file dirname [file normalize [info script]]]]
 set elf [file join $root build lwip_capture aragatz_capture.elf]
 set banner "Listening on TCP 5001"
 if {"--hvps-lab" in $argv} {
-    puts "HVPS SPI lab build. Use only with the HV module disconnected."
+    puts "HVPS SPI and manual cathode lab build. Use only with the HV module disconnected."
     set elf [file join $root build hvps_lab aragatz_control.elf]
     set banner "Control TCP 5002, data TCP 5003"
 } elseif {"--control" in $argv} {
