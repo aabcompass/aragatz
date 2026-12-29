@@ -2,16 +2,38 @@
 # Copy the existing Control BIT and ELF to the TFTP server over SSH.
 set -euo pipefail
 
-SERVER=''  # [user@]IP of the TFTP server
-PORT=''    # SSH port on that server
-JUMP=''    # Optional SSH jump host: [user@]host[:port]
-
-if [[ -z "$SERVER" || -z "$PORT" ]]; then
-    echo "Set SERVER and PORT in scripts/cpfw.sh first." >&2
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+config="$root/scripts/cpfw.conf"
+if [[ ! -f "$config" || ! -r "$config" ]]; then
+    echo "Create scripts/cpfw.conf from scripts/cpfw.conf.example first." >&2
     exit 2
 fi
 
-root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+# Read the file as data, without executing shell commands or expanding values.
+ip='' login='' port='' jump=''
+while IFS= read -r line || [[ -n "$line" ]]; do
+    line=${line%$'\r'}
+    case "$line" in
+        ''|'#'*) continue ;;
+        IP=*)    ip=${line#*=} ;;
+        LOGIN=*) login=${line#*=} ;;
+        PORT=*)  port=${line#*=} ;;
+        JUMP=*)  jump=${line#*=} ;;
+        *) echo "Invalid line in scripts/cpfw.conf. Use KEY=value." >&2; exit 2 ;;
+    esac
+done < "$config"
+
+if [[ ! $ip =~ ^[[:alnum:]][[:alnum:]._-]*$ ||
+      ! $login =~ ^[[:alnum:]_][[:alnum:]_.-]*$ ||
+      ! $port =~ ^[0-9]{1,5}$ ]] || (( 10#$port < 1 || 10#$port > 65535 )); then
+    echo "Set IP, LOGIN and PORT (1-65535) in scripts/cpfw.conf." >&2
+    exit 2
+fi
+if [[ -n $jump && ! $jump =~ ^[[:alnum:]_][[:alnum:]_.@,:-]*$ ]]; then
+    echo "Invalid JUMP in scripts/cpfw.conf." >&2
+    exit 2
+fi
+
 bit="$root/vitis_workspace/design_1_wrapper_1/export/design_1_wrapper_1/hw/design_1_wrapper.bit"
 elf="$root/build/control/aragatz_control.elf"
 for file in "$bit" "$elf"; do
@@ -27,8 +49,8 @@ tmp=$(mktemp -d)
 trap 'rm -f -- "$tmp/design_1_wrapper.bit" "$tmp/lwip_proj.elf"; rmdir -- "$tmp"' EXIT
 install -m 0644 -- "$bit" "$tmp/design_1_wrapper.bit"
 install -m 0644 -- "$elf" "$tmp/lwip_proj.elf"
-opts=(-p -P "$PORT")
-if [[ -n "$JUMP" ]]; then
-    opts+=(-J "$JUMP")
+opts=(-p -P "$port")
+if [[ -n "$jump" ]]; then
+    opts+=(-J "$jump")
 fi
-scp "${opts[@]}" -- "$tmp/design_1_wrapper.bit" "$tmp/lwip_proj.elf" "$SERVER:/tftpboot/"
+scp "${opts[@]}" -- "$tmp/design_1_wrapper.bit" "$tmp/lwip_proj.elf" "$login@$ip:/tftpboot/"

@@ -1,0 +1,8 @@
+# Copy to scripts/cpfw.conf with mode 0600. Use plain values without quotes.
+# TFTP server address, SSH login and SSH port.
+IP=
+LOGIN=
+PORT=
+
+# Optional SSH jump host, [user@]host[:port].
+JUMP=

@@ -30,6 +30,9 @@
 build/
 reports/
 
+# Local SSH settings for copying firmware
+/scripts/cpfw.conf
+
 # Editors
 *~
 *.swp
