@@ -1,5 +1,5 @@
-/* No HVPS startup code or IRQ changes. The only SPI operation in production
- * is an explicit six-frame read of MCP23S08 IODIR and IOCON. */
+/* No HVPS startup code or IRQ changes. Production SPI is limited to
+ * explicit reads of a fixed set of MCP23S08 registers. */
 #include "control.h"
 #include <stdio.h>
 
@@ -126,28 +126,47 @@ const char *diag_hvps_spi(char *out)
 }
 #endif
 
-const char *diag_hvps_expanders(char *out)
+const char *diag_hvps_expanders(int snapshot, char *out)
 {
-    /* MCP23S08 IODIR and IOCON only. Do not initialize HAEN, touch outputs
-     * or acknowledge interrupts by reading GPIO/INTCAP. */
+    /* The first two entries preserve the Control 3.8 expanders request.
+     * Exclude INTCAP (0x08) and GPIO (0x09), which clear interrupts.
+     * Each address gets its own read frame, independent of IOCON.SEQOP. */
+    static const struct { unsigned addr; const char *name; } regs[] = {
+        {0x00, "iodir"}, {0x05, "iocon"}, {0x01, "ipol"},
+        {0x02, "gpinten"}, {0x03, "defval"}, {0x04, "intcon"},
+        {0x06, "gppu"}, {0x07, "intf"}, {0x0a, "olat"}
+    };
+    enum { CHIPS = 3, REG_COUNT = sizeof regs / sizeof regs[0] };
+    const unsigned count = snapshot ? REG_COUNT : 2;
+    uint8_t value[CHIPS][REG_COUNT];
     struct spi_session s;
     const char *error = spi_begin(&s);
     if (error) return error;
-    unsigned value[6];
-    for (unsigned i=0; i<6; ++i) {
-        unsigned opcode = 0x41U + 2U*(i/2);
-        unsigned reg = i%2 ? 0x05U : 0x00U;
-        uint32_t data[3] = {(opcode << 16) | (reg << 8) | 0xffU, 0, 0};
-        error = spi_frame(&s, 1, data, NULL);
-        if (error) return spi_end(&s, error);
-        value[i] = Xil_In32(HK_BASE + HK_DATAOUT) & 0xffU;
+    for (unsigned chip=0; chip<CHIPS; ++chip) {
+        unsigned opcode = 0x41U + 2U*chip;
+        for (unsigned i=0; i<count; ++i) {
+            uint32_t data[3] = {(opcode << 16) | (regs[i].addr << 8) | 0xffU, 0, 0};
+            error = spi_frame(&s, 1, data, NULL);
+            if (error) return spi_end(&s, error);
+            value[chip][i] = Xil_In32(HK_BASE + HK_DATAOUT) & 0xffU;
+        }
     }
     error = spi_end(&s, NULL);
     if (error) return error;
-    snprintf(out, RESPONSE_SIZE,
-             "OK frames=6 restored=1 exp1_iodir=0x%02x exp1_iocon=0x%02x"
-             " exp2_iodir=0x%02x exp2_iocon=0x%02x exp3_iodir=0x%02x exp3_iocon=0x%02x"
-             " hvon=unknown hvok=unknown", value[0], value[1], value[2], value[3], value[4], value[5]);
+
+    int n = snprintf(out, RESPONSE_SIZE, "OK frames=%u restored=1", CHIPS*count);
+    if (n < 0 || (size_t)n >= RESPONSE_SIZE) return "RESPONSE_SIZE";
+    size_t used = (size_t)n;
+    for (unsigned chip=0; chip<CHIPS; ++chip) {
+        for (unsigned i=0; i<count; ++i) {
+            n = snprintf(out+used, RESPONSE_SIZE-used, " exp%u_%s=0x%02x",
+                         chip+1, regs[i].name, (unsigned)value[chip][i]);
+            if (n < 0 || (size_t)n >= RESPONSE_SIZE-used) return "RESPONSE_SIZE";
+            used += (size_t)n;
+        }
+    }
+    n = snprintf(out+used, RESPONSE_SIZE-used, " hvon=unknown hvok=unknown");
+    if (n < 0 || (size_t)n >= RESPONSE_SIZE-used) return "RESPONSE_SIZE";
     return NULL;
 }
 
@@ -273,8 +292,9 @@ const char *diag_hvps(int test_axi, char *out)
     return NULL;
 }
 #else
-const char *diag_hvps_expanders(char *out)
+const char *diag_hvps_expanders(int snapshot, char *out)
 {
+    (void)snapshot;
     (void)out;
     return "HVPS_UNAVAILABLE";
 }

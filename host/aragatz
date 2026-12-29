@@ -402,8 +402,8 @@ Capture and generator layout checks, not bitstream identity or DDR tests.""")
     hvps = command(tests, "hvps", "Inspect HVPS registers or read the expanders.", """\
 The default request only reads registers. READY refers to the selected SPI
 engine, intr_level is active low. HVON and HVOK require external feedback.
-With Control 3.8, --expanders issues six SPI reads without initializing HAEN.
-Verify HV is off independently and stop capture and the generator first.
+The expander diagnostics never initialize HAEN or read GPIO or INTCAP.
+Verify HV is off independently, stop capture and the generator, drain banks.
 Use --axi and --spi only on the bench with the HV module disconnected.""")
     hvps.allow_abbrev = False
     test = hvps.add_mutually_exclusive_group()
@@ -413,6 +413,8 @@ Use --axi and --spi only on the bench with the HV module disconnected.""")
                       help="Lab firmware only. Exercise both SPI engines and check READY transitions.")
     test.add_argument("--expanders", action="store_true",
                       help="Read raw MCP23S08 IODIR and IOCON bytes at three SPI addresses.")
+    test.add_argument("--snapshot", action="store_true",
+                      help="Control 3.9. Read nine MCP23S08 registers per address (27 SPI reads).")
     hp0 = command(tests, "hp0", "Test DDR bank boundaries and address aliasing through HP0.", """\
 This test writes 19 patterns through Capture into the two halves of d1's pool.
 Stop the generator and all Capture channels and drain all banks first.
@@ -468,6 +470,7 @@ def execute(args):
         return bank_toc(live, archive, args.channel, args.limit or 10)
     if group=="diag" and op=="ps": return call(group,op)
     if group=="diag" and op=="hvps":
+        if args.snapshot: return call(group,op,"snapshot")
         if args.expanders: return call(group,op,"expanders")
         if args.spi: return call(group,op,"spi")
         return call(group,op,"axi") if args.axi else call(group,op)

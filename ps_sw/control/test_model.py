@@ -59,6 +59,8 @@ class ModelTest(unittest.TestCase):
                 cases.extend(["exp", "restore", "shifters",
                               "net103", "net42", "net2", "net_bad", "net_no_file", "net_io",
                               "net_power", "net_chain", "net_size", "reboot"])
+            if channels == 1:
+                cases.extend(["snapshot_timeout", "snapshot_restore"])
             for case in cases:
                 with self.subTest(case=case):
                     subprocess.run([str(exe)], env=dict(os.environ, AR_MODEL_CASE=case),

@@ -57,7 +57,9 @@ class HvpsTest(unittest.TestCase):
         self.assertIn("HVPS_EXP_UNCONFIRMED", err)
 
     def test_explicit_mode_only(self):
-        for invalid in (["--axi","--spi"], ["--spi","--expanders"], ["--axi","--expanders"], ["--sp"], ["--exp"]):
+        for invalid in (["--axi","--spi"], ["--spi","--expanders"], ["--axi","--expanders"],
+                        ["--snapshot","--axi"], ["--snapshot","--spi"], ["--snapshot","--expanders"],
+                        ["--snapshot","0x09"], ["--sp"], ["--exp"], ["--snap"]):
             result = subprocess.run([sys.executable, str(CLI), "--board", "127.0.0.1",
                                      "diag", "hvps", *invalid], capture_output=True, timeout=4)
             self.assertEqual(result.returncode, 2)
@@ -78,6 +80,23 @@ class HvpsTest(unittest.TestCase):
         self.assertNotEqual(code, 0)
         self.assertFalse(out)
         self.assertIn("HVPS_EXP_TIMEOUT", err)
+
+    def test_snapshot(self):
+        expected = {"frames": "27", "restored": "1", "hvon": "unknown", "hvok": "unknown"}
+        registers = ("iodir", "iocon", "ipol", "gpinten", "defval", "intcon", "gppu", "intf", "olat")
+        for chip in range(1, 4):
+            for index, name in enumerate(registers):
+                expected[f"exp{chip}_{name}"] = f"0x{chip * 16 + index:02x}"
+        reply = "OK " + " ".join(f"{key}={value}" for key, value in expected.items()) + "\n"
+        request = b"diag hvps snapshot\n"
+        code, out, err = self.exchange(["--snapshot"], request, reply.encode())
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out), expected)
+        for error in ("SYNTAX", "BUSY", "HVPS_EXP_TIMEOUT", "HVPS_SPI_RESTORE"):
+            code, out, err = self.exchange(["--snapshot"], request, f"ERR {error}\n".encode())
+            self.assertNotEqual(code, 0)
+            self.assertFalse(out)
+            self.assertIn(error, err)
 
     def test_hvps_jobs(self):
         for args, wire, reply, key, value in (

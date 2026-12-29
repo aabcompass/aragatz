@@ -12,9 +12,9 @@
 #if !AR_HAVE_HVPS
 #error "HVPS lab diagnostics require an XSA and BSP with both HVPS windows"
 #endif
-#define CONTROL_VERSION "3.8-lab"
+#define CONTROL_VERSION "3.9-lab"
 #else
-#define CONTROL_VERSION "3.8"
+#define CONTROL_VERSION "3.9"
 #endif
 #define POOL_SIZE 0x10000000U
 #define MAX_BANK_BYTES (POOL_SIZE / 2U)
@@ -91,7 +91,7 @@ void diag_service(void);
 const char *diag_start(struct channel *c);
 void diag_status(char *out);
 const char *diag_hvps(int test_axi, char *out);
-const char *diag_hvps_expanders(char *out);
+const char *diag_hvps_expanders(int snapshot, char *out);
 #if ARAGATZ_HVPS_LAB
 #define HVPS_ECS 9
 const char *diag_hvps_spi(char *out);
