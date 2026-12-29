@@ -91,6 +91,7 @@ void Xil_Out32(UINTPTR, uint32_t);
 #include <stdint.h>
 typedef uint64_t XTime;
 void XTime_GetTime(XTime *);
+#define XPAR_CPU_CORTEXA9_CORE_CLOCK_FREQ_HZ 800000000U
 #define COUNTS_PER_SECOND 1000000
 #define PLATFORM_EMAC_BASEADDR XPAR_XEMACPS_0_BASEADDR
 void Xil_DCacheFlushRange(INTPTR, uint32_t);

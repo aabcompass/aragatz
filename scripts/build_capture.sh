@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Usage: ./scripts/build_capture.sh [--control|--hvps-lab|--hw-tests] [vitis_workspace]
+# Usage: ./scripts/build_capture.sh [--control|--control-wdt|--hvps-lab|--hw-tests] [vitis_workspace]
 # ARM_GCC can override the compiler, e.g. ARM_GCC=/opt/Xilinx/.../arm-none-eabi-gcc.
 set -euo pipefail
 
@@ -7,11 +7,12 @@ root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 mode=capture
 case ${1:-} in
     --control)  mode=control; shift ;;
+    --control-wdt) mode=control_wdt; shift ;;
     --hvps-lab) mode=hvps_lab; shift ;;
     --hw-tests) mode=hw-tests; shift ;;
 esac
 if (( $# > 1 )) || [[ ${1:-} == --* ]]; then
-    echo "Usage: $0 [--control|--hvps-lab|--hw-tests] [vitis_workspace]" >&2
+    echo "Usage: $0 [--control|--control-wdt|--hvps-lab|--hw-tests] [vitis_workspace]" >&2
     exit 2
 fi
 ws=$(cd -- "${1:-$root/vitis_workspace}" && pwd)
@@ -25,14 +26,17 @@ out="$root/build/lwip_capture"
 
 name=aragatz_capture
 flags=()
-if [[ $mode == control || $mode == hvps_lab ]]; then
+if [[ $mode == control || $mode == control_wdt || $mode == hvps_lab ]]; then
     app="$root/ps_sw/control"
     out="$root/build/$mode"
     name=aragatz_control
     # Keep the generated echo main intact. Check PS before it starts lwIP
     # and keep the static GEM0 address even when the BSP includes DHCP.
     flags+=(-Wl,--wrap=outbyte -Wl,--wrap=main -Wl,--wrap=xemac_add -Wl,--wrap=dhcp_start)
-    if [[ $mode == hvps_lab ]]; then
+    if [[ $mode == control_wdt ]]; then
+        flags+=(-DARAGATZ_BOOT_WDT=1)
+        echo "Boot watchdog: send aragatz info within 60 seconds of each ELF start."
+    elif [[ $mode == hvps_lab ]]; then
         flags+=(-DARAGATZ_HVPS_LAB=1)
         echo "HVPS SPI and manual cathode lab build. Use only with the HV module disconnected."
     fi
@@ -110,7 +114,7 @@ mkdir -p -- "$out"
 stage=$(mktemp -d "$out/.compile.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 # Reserve Capture DDR in a private copy of the echo linker script.
-if [[ $mode == control || $mode == hvps_lab ]]; then
+if [[ $mode == control || $mode == control_wdt || $mode == hvps_lab ]]; then
     python3 -B "$app/layout.py" "$ws/$platform/export/$platform/hw/design_1_wrapper.xsa" "$inc/xparameters.h" "$echo_src/lscript.ld" "$stage"
     sources=("$app"/*.c)
 else

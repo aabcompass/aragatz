@@ -59,6 +59,16 @@ static err_t drop(struct session *s)
 static void reply(struct session *s,const char *msg,enum phase phase)
 {
     if(msg) snprintf(s->header,sizeof s->header,"%s",msg);
+#if ARAGATZ_BOOT_WDT
+    /* Includes accepted reboot handshakes and diagnostic-only mode.
+     * command() tokenizes the request in place, leaving its first token. */
+    if (s==&ctl && !strncmp(s->header,"OK",2) &&
+        (!s->header[2] || s->header[2]==' ')) {
+        boot_wdt_confirm();
+        if (!strcmp(s->input+strspn(s->input," "),"info"))
+            boot_wdt_info(s->header);
+    }
+#endif
     s->header_size=strlen(s->header);
     s->header[s->header_size++]='\n';
     s->queued=0; s->acked=0; s->phase=phase;

@@ -3,6 +3,13 @@
 set -euo pipefail
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+mode=control
+if [[ $# == 1 && $1 == --control-wdt ]]; then
+    mode=control_wdt
+elif (( $# )); then
+    echo "Usage: $0 [--control-wdt]" >&2
+    exit 2
+fi
 config="$root/scripts/cpfw.conf"
 if [[ ! -f "$config" || ! -r "$config" ]]; then
     echo "Create scripts/cpfw.conf from scripts/cpfw.conf.example first." >&2
@@ -35,7 +42,7 @@ if [[ -n $jump && ! $jump =~ ^[[:alnum:]_][[:alnum:]_.@,:-]*$ ]]; then
 fi
 
 bit="$root/vitis_workspace/design_1_wrapper_1/export/design_1_wrapper_1/hw/design_1_wrapper.bit"
-elf="$root/build/control/aragatz_control.elf"
+elf="$root/build/$mode/aragatz_control.elf"
 for file in "$bit" "$elf"; do
     if [[ ! -f "$file" || ! -r "$file" || ! -s "$file" ]]; then
         echo "Missing, unreadable or empty file: $file" >&2

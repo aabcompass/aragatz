@@ -1,5 +1,7 @@
 # Aragatz FPGA Project
 
+[Control 3.9 с таймером запуска — сборка, стенд и восстановление по TFTP](ps_sw/control/README.md#boot-wdt)
+
 [HVPS — сборка Vivado и диагностика по Ethernet в Control 3.9](docs/hvps.md)
 
 [Память DDR в Control 3.1 — адреса, очередь, STOP, восстановление и метки времени](docs/ddr.md)

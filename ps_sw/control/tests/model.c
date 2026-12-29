@@ -130,6 +130,43 @@ static const char *scenario(void) {
     const char *name = getenv("AR_MODEL_CASE");
     return name ? name : "normal";
 }
+#if ARAGATZ_BOOT_WDT
+/* CPU0 private watchdog. Its clock runs without any lwIP callback or
+ * transfer_data(). Enforce ownership and the two-write disable sequence. */
+static uint32_t wd_control, wd_count;
+static unsigned wd_writes, wd_key, wd_resets;
+static void wd_write(UINTPTR a, uint32_t v)
+{
+    assert(strcmp(scenario(),"wdt_busy") && strcmp(scenario(),"wdt_route"));
+    ++wd_writes;
+    if (wd_key) {
+        assert(a==0xf8f00634 && v==0x87654321);
+        wd_key=0;
+        if (strcmp(scenario(),"wdt_stop_error")) wd_control &= ~8U;
+    } else if (a==0xf8f00634) {
+        assert(in_main && v==0x12345678);
+        wd_key=1;
+    } else if (a==0xf8f00620) {
+        assert(!in_main && !slcr_reads && !afi_reads && wd_writes==1 && v==1500000000U);
+        wd_count=v;
+    } else {
+        assert(a==0xf8f00628);
+        if (!in_main) assert(v==0xf09 && wd_writes==2);
+        else assert(!v && wd_writes==5);
+        if (strcmp(scenario(),"wdt_arm_error")) wd_control=v | (wd_control & 8U);
+    }
+}
+static void wd_seconds(unsigned seconds)
+{
+    ticks+=(XTime)seconds*COUNTS_PER_SECOND;
+    if (!(wd_control & 1U)) return;
+    uint64_t ticks=400000000ULL*seconds/(((wd_control>>8)&255)+1U);
+    if (ticks>=wd_count) {
+        if (wd_control & 8U) ++wd_resets;
+        wd_count=wd_control=0;
+    } else wd_count-=(uint32_t)ticks;
+}
+#endif
 static uint32_t ps_read(UINTPTR a) {
     assert(!in_main);
     const char *fault = scenario();
@@ -161,6 +198,15 @@ static uint32_t ps_read(UINTPTR a) {
 }
 static unsigned resets, reset_locked, slcr_locked=1, gem=0x1c;
 uint32_t Xil_In32(UINTPTR a) {
+#if ARAGATZ_BOOT_WDT
+    if (a==0xf8000258) {
+        assert(!in_main && !slcr_reads && !wd_writes);
+        return !strcmp(scenario(),"wdt_repeat") ? 0x20000 : 0x480000;
+    }
+    if (a==0xf800024c) { assert(!in_main); return !strcmp(scenario(),"wdt_route"); }
+    if (a==0xf8f00628) return !strcmp(scenario(),"wdt_busy") ? 1U : wd_control;
+    if (a==0xf8f00624) return wd_count;
+#endif
     if (in_main) {
         if (a==0xf8000000) return reset_locked;
         if (a==0xf800000c) return slcr_locked;
@@ -212,6 +258,9 @@ static void capture_event(unsigned channel, unsigned index) {
 }
 static void event(unsigned index) { capture_event(0, index); }
 void Xil_Out32(UINTPTR a,uint32_t value) {
+#if ARAGATZ_BOOT_WDT
+    if (a>=0xf8f00620 && a<=0xf8f00634) { wd_write(a,value); return; }
+#endif
     assert(in_main);
     switch (a) {
     case 0xf8000008: assert(value==0xdf0d && slcr_locked); slcr_locked=0; return;
@@ -704,12 +753,71 @@ static void reject_reboot(unsigned peer,const char *line,const char *expected)
     tx[queued]=0;
     assert(closed && !resets && !strcmp((char *)tx,expected));
 }
+#if ARAGATZ_BOOT_WDT
+static void check_watchdog(void)
+{
+    const char *test=scenario();
+    struct tcp_pcb p;
+    if (!strcmp(test,"wdt_timeout") || !strcmp(test,"wdt_repeat")) {
+        assert(wd_control==0xf09 && wd_writes==2);
+        open_data(&p);
+        feed(&p,"NEXT ALL\n");
+        transfer_data();
+        assert(closed && !memcmp(tx,"EMPTY\n",6));
+        reject_reboot(3,prepare,"ERR REBOOT_PEER\n");
+        reject_reboot(2,"info extra\n","ERR COMMAND\n");
+        reject_reboot(2,"\n","ERR COMMAND\n");
+        open_ctl(&p,2);
+        feed(&p,"inf");
+        wd_seconds(59);
+        assert(wd_count==25000000U && !wd_resets && wd_writes==2);
+        wd_seconds(1);
+        assert(wd_resets==1 && !resets);
+        return;
+    }
+    int skipped=!strcmp(test,"wdt_route") || !strcmp(test,"wdt_busy");
+    assert(wd_writes==(skipped ? 0U : 2U));
+    wd_seconds(59);
+    if (!strcmp(test,"wdt_other")) {
+        open_ctl(&p,2);
+        feed(&p,"devices\n");
+        assert(wd_writes==5 && !wd_control);
+        transfer_data();
+        assert(closed && !memcmp(tx,"OK ",3));
+    }
+    const char *expect=!strcmp(test,"wdt_route") ? "boot_wdt=cpu_only" :
+                       !strcmp(test,"wdt_busy") ? "boot_wdt=in_use" :
+                       !strcmp(test,"wdt_arm_error") ? "boot_wdt=arm_error" :
+                       !strcmp(test,"wdt_stop_error") ? "boot_wdt=stop_error" :
+                       "boot_wdt=confirmed";
+    for (unsigned i=0; i<2; ++i) {
+        open_ctl(&p,2);
+        feed(&p,"  inf");
+        feed(&p,"o  \n");
+        assert(wd_writes==(skipped ? 0U : 5U) && !wd_key);
+        transfer_data();
+        tx[queued]=0;
+        assert(closed && strstr((char*)tx,"firmware=control-3.9-wdt "));
+        assert(strstr((char*)tx,expect));
+        assert(strstr((char*)tx," wdt_timeout_s=60 reboot_status=0x00480000"));
+        if (!strcmp(expect,"boot_wdt=confirmed"))
+            assert(strstr((char*)tx,i ? " wdt_confirmed_s=180\n" : " wdt_confirmed_s=0\n"));
+        else assert(!strstr((char*)tx," wdt_confirmed_s="));
+        wd_seconds(180);
+        assert(!wd_resets && !resets);
+    }
+}
+#endif
+
 static void challenge(struct tcp_pcb *p,char *confirm)
 {
     open_ctl(p,2);
     feed(p,prepare);
     transfer_data();
     assert(!closed && queued==38 && !memcmp(tx,"OK challenge=0123456789abcdef",29));
+#if ARAGATZ_BOOT_WDT
+    assert(!wd_control && wd_writes==5);
+#endif
     snprintf(confirm,64,"reboot confirm %.24s\n",tx+13);
     p->sent(p->arg,p,queued);
     queued=0;
@@ -1024,6 +1132,9 @@ static void check_diagnostic_mode(void) {
     transfer_data();
     assert(closed && queued>0);
     tx[queued]=0;
+#if ARAGATZ_BOOT_WDT
+    assert(!wd_control && wd_writes==5);
+#endif
     const char *reply=(const char *)tx;
     const char *why=layout ? "reason=LAYOUT" :
                     !strcmp(scenario(),"reset") ? "reason=FPGA_RESET" :
@@ -1054,6 +1165,15 @@ static void check_diagnostic_mode(void) {
 int main(void){
     assert(slcr_reads==12 && !pl_accesses);
     in_main=1;
+#if ARAGATZ_BOOT_WDT
+    if (!strcmp(scenario(),"wdt_early")) {
+        /* No GEM, no listener, no software pump. */
+        assert(wd_control==0xf09 && wd_count==1500000000U);
+        wd_seconds(60);
+        assert(wd_resets==1 && !resets);
+        return 0;
+    }
+#endif
     struct netif netif;
     ip_addr_t ip=0, mask=0, gateway=0;
     unsigned char mac[6]={0};
@@ -1072,6 +1192,9 @@ int main(void){
     if (!strcmp(scenario(),"layout")) GREG(GEN_VERSION)=0;
     assert(!start_application());
     check_identity();
+#if ARAGATZ_BOOT_WDT
+    if (!strncmp(scenario(),"wdt_",4)) { check_watchdog(); return 0; }
+#endif
     if (!strncmp(scenario(),"net",3)) return 0;
     if (!strcmp(scenario(),"reboot")) { assert(control_ready()); check_reboot(); return 0; }
     if (!control_ready()) { check_diagnostic_mode(); return 0; }
@@ -1119,7 +1242,7 @@ int main(void){
         return 0;
     }
     check_udp();
-    cmd("info","OK board=1 protocol=2 firmware=control-3.9 channels=1");
+    cmd("info","OK board=1 protocol=2 firmware=control-" CONTROL_VERSION " channels=1");
     cmd("capture 2 start x","ERR NO_DEVICE");
     cmd("diag hp0 1","OK");cmd("gen start","ERR BUSY");
     assert(!strcmp(reboot_check(),"BUSY"));
