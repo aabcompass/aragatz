@@ -148,7 +148,7 @@ const char *hvps_command(unsigned n, char **args, char *out)
         if (fields & ~valid & DAC) return "HVPS_NEED_ALL_DAC";
         if (fields & ~valid & CATHODE) return "HVPS_NEED_ALL_CATHODE";
     }
-    error = hvps_lab_ready();
+    error = hvps_spi_ready();
     if (error) return error;
     if (fields & CATHODE) {
         error = hvps_cathode_ready(mask == ALL_ECS ? NULL : &saved.cathode);

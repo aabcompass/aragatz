@@ -1,6 +1,5 @@
-/* HVPS diagnostics for the legacy Module References. No startup code or IRQ
- * changes. Only the lab ELF can issue SPI frames or load manual cathode
- * codes. See docs/hvps.md. */
+/* No HVPS startup code or IRQ changes. The only SPI operation in production
+ * is an explicit six-frame read of MCP23S08 IODIR and IOCON. */
 #include "control.h"
 #include <stdio.h>
 
@@ -14,12 +13,15 @@ enum {
     HK_DATA1 = 0x10, HK_DATAOUT = 0x14, HK_DATA2 = 0x18, HK_DATA3 = 0x1c
 };
 
-#if ARAGATZ_HVPS_LAB
-/* Only for the board with the HV module physically disconnected. READY is
- * multiplexed by EXP_NOT_DAC. Keep selection and data stable throughout
- * each frame. The raw lwIP callback is synchronous, so bound both waits. */
+/* READY is multiplexed by EXP_NOT_DAC. Keep selection and data stable
+ * throughout each frame. Production never touches the DAC-only words. */
 static int spi_locked;
-static const unsigned spi_regs[] = {HK_EXP_NOT_DAC, HK_DATA1, HK_DATA2, HK_DATA3};
+static const unsigned spi_regs[] = {
+    HK_EXP_NOT_DAC, HK_DATA1,
+#if ARAGATZ_HVPS_LAB
+    HK_DATA2, HK_DATA3,
+#endif
+};
 enum { SPI_WORDS = sizeof spi_regs / sizeof spi_regs[0] };
 struct spi_session {
     uint32_t start, saved[SPI_WORDS];
@@ -33,11 +35,11 @@ static int spi_idle(void)
 static const char *spi_frame(const struct spi_session *s, unsigned exp,
                              const uint32_t data[3], unsigned *us)
 {
-    const uint32_t frame[SPI_WORDS] = {(s->saved[0] & ~1U) | exp, data[0], data[1], data[2]};
     for (unsigned i=0; i<SPI_WORDS; ++i) {
         UINTPTR reg = HK_BASE + spi_regs[i];
-        Xil_Out32(reg, frame[i]);
-        if (Xil_In32(reg) != frame[i]) return "HVPS_SPI_SETUP";
+        uint32_t value = i ? data[i-1] : ((s->saved[0] & ~1U) | exp);
+        Xil_Out32(reg, value);
+        if (Xil_In32(reg) != value) return "HVPS_SPI_SETUP";
         if (!i && !spi_idle()) return "HVPS_SPI_BUSY";
     }
     if (!spi_idle()) return "HVPS_SPI_BUSY";
@@ -63,13 +65,13 @@ static const char *spi_frame(const struct spi_session *s, unsigned exp,
     return exp ? "HVPS_EXP_TIMEOUT" : "HVPS_DAC_TIMEOUT";
 }
 
-const char *hvps_lab_ready(void)
+const char *hvps_spi_ready(void)
 {
     if (spi_locked) return "HVPS_SPI_LOCKED";
     if (diag_busy() || (gen_rd(GEN_STATUS) & 1U)) return "BUSY";
     for (unsigned i=0; i<channel_count; ++i) {
         struct channel *c = &channels[i];
-        if (c->enabled || c->active >= 0 || c->used || c->fault) return "BUSY";
+        if (c->enabled || c->stopping || c->active >= 0 || c->used || c->fault) return "BUSY";
         unsigned state = rd(c,CAP_STATUS) & 15U;
         if (state != CAP_STATE_IDLE && state != CAP_STATE_END) return "BUSY";
     }
@@ -78,7 +80,7 @@ const char *hvps_lab_ready(void)
 
 static const char *spi_begin(struct spi_session *s)
 {
-    const char *error = hvps_lab_ready();
+    const char *error = hvps_spi_ready();
     if (error) return error;
     s->start = Xil_In32(HK_BASE + HK_START);
     if (s->start & 1U) return "HVPS_SPI_BUSY";
@@ -106,6 +108,7 @@ static const char *spi_end(const struct spi_session *s, const char *error)
     return error;
 }
 
+#if ARAGATZ_HVPS_LAB
 const char *diag_hvps_spi(char *out)
 {
     struct spi_session s;
@@ -121,6 +124,7 @@ const char *diag_hvps_spi(char *out)
              " restored=1 hvon=unknown hvok=unknown", exp_us, dac_us);
     return NULL;
 }
+#endif
 
 const char *diag_hvps_expanders(char *out)
 {
@@ -147,6 +151,7 @@ const char *diag_hvps_expanders(char *out)
     return NULL;
 }
 
+#if ARAGATZ_HVPS_LAB
 const char *hvps_dac_frame(unsigned row, const uint16_t dac[HVPS_ECS])
 {
     /* hv_cath setDacValue_list: DATA1/2/3 carry EC1/4/7, then 2/5/8,
@@ -194,7 +199,7 @@ static int cathode_set(unsigned offset, uint32_t mask, uint32_t value)
 const char *hvps_cathode_write(uint32_t word, const uint32_t *previous)
 {
     if (word & ~CATH_MASK) return "RANGE";
-    const char *error = hvps_lab_ready();
+    const char *error = hvps_spi_ready();
     if (!error) error = hvps_cathode_ready(previous);
     if (error) return error;
     int stopped = !(Xil_In32(CATH_BASE + CATH_DIVIDER) & 0xffffU);
@@ -268,6 +273,12 @@ const char *diag_hvps(int test_axi, char *out)
     return NULL;
 }
 #else
+const char *diag_hvps_expanders(char *out)
+{
+    (void)out;
+    return "HVPS_UNAVAILABLE";
+}
+
 const char *diag_hvps(int test_axi, char *out)
 {
     (void)test_axi;

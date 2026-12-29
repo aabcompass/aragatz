@@ -230,7 +230,7 @@ static const char *dispatch(unsigned n,char **a,char *out)
 #if ARAGATZ_HVPS_LAB
         if (devices) APPEND(" hvps_diag=read,axi,spi,expanders hvps_ops=status,config,configure hvps_fields=dac,cathode");
 #elif AR_HAVE_HVPS
-        if (devices) APPEND(" hvps_diag=read,axi");
+        if (devices) APPEND(" hvps_diag=read,axi,expanders");
 #endif
         return NULL;
     }
@@ -293,9 +293,10 @@ static const char *dispatch(unsigned n,char **a,char *out)
     if (n>=2 && IS(a[0],"diag") && IS(a[1],"hvps")) {
         if (n==2) return diag_hvps(0,out);
         if (n==3 && IS(a[2],"axi")) return diag_hvps(1,out);
-        if (n==3 && (IS(a[2],"spi") || IS(a[2],"expanders"))) {
+        if (n==3 && IS(a[2],"expanders")) return diag_hvps_expanders(out);
+        if (n==3 && IS(a[2],"spi")) {
 #if ARAGATZ_HVPS_LAB
-            return IS(a[2],"spi") ? diag_hvps_spi(out) : diag_hvps_expanders(out);
+            return diag_hvps_spi(out);
 #else
             return "HVPS_LAB_ONLY";
 #endif

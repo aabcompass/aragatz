@@ -56,7 +56,8 @@ class ModelTest(unittest.TestCase):
             elif channels == 3:
                 cases.append("width2")
             else:
-                cases.extend(["net103", "net42", "net2", "net_bad", "net_no_file", "net_io",
+                cases.extend(["exp", "restore", "shifters",
+                              "net103", "net42", "net2", "net_bad", "net_no_file", "net_io",
                               "net_power", "net_chain", "net_size", "reboot"])
             for case in cases:
                 with self.subTest(case=case):

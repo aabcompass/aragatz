@@ -73,16 +73,19 @@ static uint32_t cath[13] = {
     [0]=0xfffc0000U, [1]=0xfffffffeU, [2]=0xfffffffcU, [6]=0xffffffe3U, [12]=0xffff0123U
 };
 static unsigned hv_reads, hv_writes, fail_write;
-#endif
-#if ARAGATZ_HVPS_LAB
 /* Hardware starts on the falling edge. The first READY sample still reads 1.
  * The two engines take different numbers of simulated microseconds. */
 static uint32_t hk[8] = {0, 0, 0xfffffffeU, 0, 0x1234, 0, 0x56, 0x78};
 static unsigned started, remaining, skip_frame, stuck_frame, bad_setup, bad_restore;
 static uint32_t frames[6][4];
+#if ARAGATZ_HVPS_LAB
 static unsigned cath_writes, cath_offset[8], cath_fail;
 static uint32_t cath_value[8];
+#endif
 static uint32_t spi_read(unsigned offset) {
+#if !ARAGATZ_HVPS_LAB
+    assert(offset!=24 && offset!=28);
+#endif
     if (offset==20) {
         assert(!remaining && (hk[2]&1) && started);
         return 0xffffffa0U + started;
@@ -98,6 +101,11 @@ static uint32_t spi_read(unsigned offset) {
 static void spi_write(unsigned offset, uint32_t value) {
     assert(!remaining);
     assert(offset==0 || offset==8 || offset==16 || offset==24 || offset==28);
+#if !ARAGATZ_HVPS_LAB
+    assert(offset!=24 && offset!=28);
+    if (offset==0 && (value&1)) assert(hk[2]&1);
+    if (bad_restore && offset==16 && value==0x1234) return;
+#endif
     if (offset==0 && (value&1)) {
         assert(!hk[0] && started<6);
         frames[started][0]=hk[2]&1;
@@ -110,7 +118,7 @@ static void spi_write(unsigned offset, uint32_t value) {
         if (started!=skip_frame) remaining = (hk[2]&1) ? 8 : 24;
     }
     if (bad_restore && offset==24 && value==0x56) return;
-    if (bad_setup && offset==16 && value==0x410000U) return;
+    if (bad_setup && offset==16 && (value==0x410000U || value==0x4100ffU)) return;
     hk[offset/4]=value;
 }
 #endif
@@ -167,16 +175,11 @@ uint32_t Xil_In32(UINTPTR a) {
     /* Reject every undeclared offset and exercise the masks on status bits. */
     if (a >= 0x43c00000 && a < 0x43c30000) {
         ++hv_reads;
-#if ARAGATZ_HVPS_LAB
         if (a>=0x43c20000 && a<0x43c20020) return spi_read(a-0x43c20000);
-#endif
         switch (a) {
         case 0x43c00000: case 0x43c00004: case 0x43c00008:
         case 0x43c00018: case 0x43c00030: return cath[(a-0x43c00000)/4];
         case 0x43c0003c: return cath_scratch;
-        case 0x43c20004: return 0xffffffffU;
-        case 0x43c20008: return 0xfffffffeU;
-        case 0x43c2000c: return 0xfffffffeU;
         case 0x43c2007c: return hk_scratch;
         default: abort();
         }
@@ -233,12 +236,12 @@ void Xil_Out32(UINTPTR a,uint32_t value) {
             if (cath_writes!=cath_fail) cath[off/4]=value;
             return;
         }
+#endif
         if (a>=0x43c20000 && a<0x43c20020) {
             ++hv_writes;
             spi_write(a-0x43c20000,value);
             return;
         }
-#endif
         assert(a == 0x43c0003c || a == 0x43c2007c);
         ++hv_writes;
         if (hv_writes == fail_write) return;
@@ -289,15 +292,24 @@ static void cmd(const char *s,const char *prefix){
     if(strncmp(out,prefix,strlen(prefix))){fprintf(stderr,"%s => %s\n",s,out);abort();}
 }
 static void check_hvps(void) {
+    char query[]="devices", devices[RESPONSE_SIZE];
+    command(query,devices);
 #if !ARAGATZ_HVPS_LAB
     cmd("diag hvps spi","ERR HVPS_LAB_ONLY");
-    cmd("diag hvps expanders","ERR HVPS_LAB_ONLY");
+    cmd("hvps all on","ERR HVPS_LAB_ONLY");
+    cmd("hvps all off","ERR HVPS_LAB_ONLY");
     cmd("hvps all configure dac 0","ERR HVPS_LAB_ONLY");
     cmd("hvps 1 status","ERR HVPS_LAB_ONLY");
     cmd("hvps all configure cathode 0","ERR HVPS_LAB_ONLY");
 #endif
 #if AR_HAVE_HVPS
-    cmd("devices","OK ");
+#if ARAGATZ_HVPS_LAB
+    assert(strstr(devices," hvps_diag=read,axi,spi,expanders hvps_ops="));
+#else
+    const char *caps=strstr(devices," hvps_diag=");
+    assert(caps && !strcmp(caps," hvps_diag=read,axi,expanders"));
+#endif
+    cmd("diag hvps expanders 0x400000","ERR SYNTAX");
     cmd("diag hvps spi extra","ERR SYNTAX");
     cmd("diag hvps axi extra","ERR SYNTAX");
     cmd("reg write hvps START 1","ERR NO_DEVICE");
@@ -323,24 +335,43 @@ static void check_hvps(void) {
     fail_write=0;
     puts("PASS: HVPS read masks, scratch test, readback and restore failures");
 #else
+    assert(!strstr(devices,"hvps_diag="));
     cmd("diag hvps","ERR HVPS_UNAVAILABLE");
     cmd("diag hvps axi","ERR HVPS_UNAVAILABLE");
+    cmd("diag hvps expanders","ERR HVPS_UNAVAILABLE");
 #endif
 }
-#if ARAGATZ_HVPS_LAB
+#if AR_HAVE_HVPS
 static void check_expanders(void) {
+    const char *test="diag hvps expanders";
+    uint32_t original[8];
+    memcpy(original,hk,sizeof hk);
+    unsigned before=hv_writes;
+    GREG(GEN_STATUS)=1; cmd(test,"ERR BUSY"); GREG(GEN_STATUS)=0;
+    channels[0].used=1; cmd(test,"ERR BUSY"); channels[0].used=0;
+    channels[0].stopping=1; cmd(test,"ERR BUSY"); channels[0].stopping=0;
+    hk[0]=1; cmd(test,"ERR HVPS_SPI_BUSY"); hk[0]=0;
+    remaining=3; cmd(test,"ERR HVPS_SPI_BUSY"); remaining=0;
+    assert(hv_writes==before && !started);
+    bad_setup=1; cmd(test,"ERR HVPS_SPI_SETUP"); bad_setup=0;
+    assert(!started && !memcmp(original,hk,sizeof hk));
     const uint32_t expected[]={0x4100ff,0x4105ff,0x4300ff,0x4305ff,0x4500ff,0x4505ff};
     cmd("diag hvps expanders","OK frames=6 restored=1 exp1_iodir=0xa1 exp1_iocon=0xa2"
         " exp2_iodir=0xa3 exp2_iocon=0xa4 exp3_iodir=0xa5 exp3_iocon=0xa6 hvon=unknown hvok=unknown");
-    assert(started==6);
+    assert(started==6 && !memcmp(original,hk,sizeof hk));
     for (unsigned i=0; i<6; ++i)
-        assert(frames[i][0] && frames[i][1]==expected[i] && !frames[i][2] && !frames[i][3]);
+        assert(frames[i][0] && frames[i][1]==expected[i] &&
+               frames[i][2]==(ARAGATZ_HVPS_LAB ? 0 : original[6]) &&
+               frames[i][3]==(ARAGATZ_HVPS_LAB ? 0 : original[7]));
     started=0; skip_frame=4;
     cmd("diag hvps expanders","ERR HVPS_EXP_UNCONFIRMED");
-    assert(started==4);
+    assert(started==4 && !memcmp(original,hk,sizeof hk));
     started=skip_frame=0;
+    puts("PASS: six IODIR/IOCON read frames, no DAC select at START, restore, busy and missing READY edge");
 }
+#endif
 
+#if ARAGATZ_HVPS_LAB
 static void check_dac(void) {
     unsigned reads=hv_reads, writes=hv_writes;
     cmd("hvps 4,1 config","OK id=0 result=idle frames=0 dac_known=0 cathode_known=0 error=none ec4_dac=unknown ec1_dac=unknown");
@@ -961,6 +992,7 @@ static void check_diagnostic_mode(void) {
     cmd("gen start","ERR PL_UNAVAILABLE");
     cmd("reg read d1 VERSION","ERR PL_UNAVAILABLE");
     cmd("diag hvps","ERR PL_UNAVAILABLE");
+    cmd("diag hvps expanders","ERR PL_UNAVAILABLE");
     cmd("diag hp0 1","ERR PL_UNAVAILABLE");
     cmd("hvps all configure dac 0","ERR PL_UNAVAILABLE");
     for (int i=0; i<10; ++i) transfer_data();
@@ -1000,21 +1032,34 @@ int main(void){
         " fpga0_clk=0x00100500 throttle=0 fpga_rst=0x00000000 lvl_shftr=0xf");
     check_hvps();
 #if ARAGATZ_HVPS_LAB
-    cmd("info","OK board=1 protocol=2 firmware=control-3.7-lab channels=1");
+    cmd("info","OK board=1 protocol=2 firmware=control-3.8-lab channels=1");
     if (!strcmp(scenario(),"cathode")) check_cathode_start();
     else check_spi(scenario());
     return 0;
+#elif AR_HAVE_HVPS
+    check_expanders();
+    if (!strcmp(scenario(),"exp") || !strcmp(scenario(),"restore")) {
+        bad_restore=!strcmp(scenario(),"restore");
+        stuck_frame=bad_restore ? 0 : 3;
+        cmd("diag hvps expanders",bad_restore ? "ERR HVPS_SPI_RESTORE" : "ERR HVPS_EXP_TIMEOUT");
+        assert(started==(bad_restore ? 6U : 3U));
+        unsigned writes=hv_writes;
+        cmd("diag hvps expanders","ERR HVPS_SPI_LOCKED");
+        assert(hv_writes==writes);
+        return 0;
+    }
 #endif
     if (channel_count==3) {
         check_three_channels();
         return 0;
     }
     check_udp();
-    cmd("info","OK board=1 protocol=2 firmware=control-3.7 channels=1");
+    cmd("info","OK board=1 protocol=2 firmware=control-3.8 channels=1");
     cmd("capture 2 start x","ERR NO_DEVICE");
     cmd("diag hp0 1","OK");cmd("gen start","ERR BUSY");
     assert(!strcmp(reboot_check(),"BUSY"));
     cmd("diag hvps axi","ERR BUSY");
+    cmd("diag hvps expanders","ERR BUSY");
     for(int i=0;i<200;i++)transfer_data();
     cmd("diag status","OK state=pass");
     alias=1;cmd("diag hp0 1","OK");for(int i=0;i<200;i++) transfer_data();cmd("diag status","OK state=failed");
@@ -1025,6 +1070,7 @@ int main(void){
     cmd("reg write d1 MEM_ADDR 128","ERR FIELD");
     cmd("capture 1 configure N_FRAGMENTS 2 N_FRAMES 4","OK");
     cmd("capture 1 start 012345678901234567890123456789ab","OK");wait_write();
+    cmd("diag hvps expanders","ERR BUSY");
     assert(!strcmp(reboot_check(),"BUSY"));
     cmd("capture 1 configure N_FRAGMENTS 3","ERR BUSY");event(0);event(1);transfer_data();
     wait_write();assert(channels[0].banks[0].state==READY);

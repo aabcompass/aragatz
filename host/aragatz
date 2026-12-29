@@ -399,11 +399,12 @@ GTUs since the start of that second. gtu_ns gives the GTU duration in ns.""")
 Captured before the Vitis echo main. No new register access on this request.
 The FCLK0 value assumes a 100/3 MHz reference. PL readiness covers the
 Capture and generator layout checks, not bitstream identity or DDR tests.""")
-    hvps = command(tests, "hvps", "Inspect HVPS or run an explicit lab test.", """\
+    hvps = command(tests, "hvps", "Inspect HVPS registers or read the expanders.", """\
 The default request only reads registers. READY refers to the selected SPI
 engine, intr_level is active low. HVON and HVOK require external feedback.
-Use the tests only on the lab board with the matching HVPS bitstream.
---spi and --expanders drive real SPI pins. Disconnect the HV module first.""")
+With Control 3.8, --expanders issues six SPI reads without initializing HAEN.
+Verify HV is off independently and stop capture and the generator first.
+Use --axi and --spi only on the bench with the HV module disconnected.""")
     hvps.allow_abbrev = False
     test = hvps.add_mutually_exclusive_group()
     test.add_argument("--axi", action="store_true",
@@ -411,7 +412,7 @@ Use the tests only on the lab board with the matching HVPS bitstream.
     test.add_argument("--spi", action="store_true",
                       help="Lab firmware only. Exercise both SPI engines and check READY transitions.")
     test.add_argument("--expanders", action="store_true",
-                      help="Lab firmware only. Read raw IODIR and IOCON bytes at three SPI addresses.")
+                      help="Read raw MCP23S08 IODIR and IOCON bytes at three SPI addresses.")
     hp0 = command(tests, "hp0", "Test DDR bank boundaries and address aliasing through HP0.", """\
 This test writes 19 patterns through Capture into the two halves of d1's pool.
 Stop the generator and all Capture channels and drain all banks first.

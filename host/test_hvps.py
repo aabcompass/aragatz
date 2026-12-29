@@ -64,9 +64,20 @@ class HvpsTest(unittest.TestCase):
 
     def test_expanders(self):
         code, out, err = self.exchange(["--expanders"], b"diag hvps expanders\n",
-                                       b"OK frames=6 restored=1 exp1_iodir=0xff hvok=unknown\n")
+                                       b"OK frames=6 restored=1 exp1_iodir=0xff exp1_iocon=0x00 "
+                                       b"exp2_iodir=0x2a exp2_iocon=0x3c exp3_iodir=0x00 "
+                                       b"exp3_iocon=0x00 hvon=unknown hvok=unknown\n")
         self.assertEqual(code, 0, err)
-        self.assertEqual(json.loads(out)["exp1_iodir"], "0xff")
+        self.assertEqual(json.loads(out), {
+            "frames": "6", "restored": "1", "exp1_iodir": "0xff", "exp1_iocon": "0x00",
+            "exp2_iodir": "0x2a", "exp2_iocon": "0x3c", "exp3_iodir": "0x00",
+            "exp3_iocon": "0x00", "hvon": "unknown", "hvok": "unknown",
+        })
+        code, out, err = self.exchange(["--expanders"], b"diag hvps expanders\n",
+                                       b"ERR HVPS_EXP_TIMEOUT\n")
+        self.assertNotEqual(code, 0)
+        self.assertFalse(out)
+        self.assertIn("HVPS_EXP_TIMEOUT", err)
 
     def test_hvps_jobs(self):
         for args, wire, reply, key, value in (
