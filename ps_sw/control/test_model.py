@@ -15,13 +15,16 @@ class ModelTest(unittest.TestCase):
     def test_controller(self):
         self.run_controller(1)
 
+    def test_controller_dhcp_bsp(self):
+        self.run_controller(1, dhcp=True)
+
     def test_three_channels(self):
         self.run_controller(3)
 
     def test_hvps_lab(self):
-        self.run_controller(1, lab=True)
+        self.run_controller(1, lab=True, dhcp=True)
 
-    def run_controller(self, channels, lab=False):
+    def run_controller(self, channels, lab=False, dhcp=False):
         with tempfile.TemporaryDirectory() as tmp:
             include = Path(tmp)
             (include / "lwip").mkdir()
@@ -29,11 +32,12 @@ class ModelTest(unittest.TestCase):
             # All simulated BSP declarations live in a single guarded header.
             for name in ("board_layout.h", "platform_config.h", "xparameters.h", "xil_io.h",
                          "xtime_l.h", "xil_cache.h", "xil_printf.h", "lwip/tcp.h",
-                         "lwip/opt.h", "netif/xadapter.h", "lwip/udp.h", "lwip/pbuf.h"):
+                         "lwip/opt.h", "lwip/dhcp.h", "netif/xadapter.h", "lwip/udp.h", "lwip/pbuf.h"):
                 (include / name).write_text('#include "model.h"\n')
             exe = include / "model"
             subprocess.run([
                 "cc", "-Wall", "-Wextra", "-Werror", "-O2", "-no-pie", "-DARAGATZ_HOST_TEST",
+                f"-DLWIP_DHCP={int(dhcp)}",
                 *(["-DARAGATZ_TEST_THREE"] if channels == 3 else []),
                 *(["-DARAGATZ_HVPS_LAB=1"] if lab else []),
                 "-I", str(include), "-I", str(APP), "-I", str(APP/"tests"),
@@ -42,7 +46,7 @@ class ModelTest(unittest.TestCase):
                                              "hvps_service.c", "ps_startup.c", "network.c", "debug.c",
                                              "uenv.c", "sd_reader.c", "identity.c", "reboot.c",
                                              "tests/identity.c")),
-                "-Wl,--wrap=main,--wrap=xemac_add,--defsym,__aragatz_capture_base=0x10000000,"
+                "-Wl,--wrap=main,--wrap=xemac_add,--wrap=dhcp_start,--defsym,__aragatz_capture_base=0x10000000,"
                 f"--defsym,__aragatz_capture_limit={((1 + channels) << 28):#x}",
                 "-o", str(exe)], check=True)
             cases = ["exp", "dac", "restore", "cathode"] if lab else ["normal"]

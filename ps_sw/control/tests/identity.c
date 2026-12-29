@@ -116,8 +116,17 @@ struct netif *xemac_add(struct netif *n,ip_addr_t *ip,ip_addr_t *mask,ip_addr_t 
     assert(*ip==(is("net42") ? 0xc0a8072a : 0xc0a8070a));
     assert(*mask==0xffffff00 && *gw==0xc0a80701);
     assert(!memcmp(mac,"\x00\x0a\x35\x00\x01",5) && mac[5]==(is("net42") ? 0x22 : 2));
+    n->ip_addr=*ip;
     return n;
 }
+#if LWIP_DHCP
+err_t dhcp_start(struct netif *n)
+{
+    /* Clear the address to make an unexpected DHCP call observable. */
+    n->ip_addr=0;
+    return ERR_OK;
+}
+#endif
 void check_identity(void)
 {
     char input[]="info", out[RESPONSE_SIZE];

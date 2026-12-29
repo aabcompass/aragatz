@@ -29,8 +29,9 @@ if [[ $mode == control || $mode == hvps_lab ]]; then
     app="$root/ps_sw/control"
     out="$root/build/$mode"
     name=aragatz_control
-    # Keep the generated echo main intact. Check PS before it starts lwIP.
-    flags+=(-Wl,--wrap=outbyte -Wl,--wrap=main -Wl,--wrap=xemac_add)
+    # Keep the generated echo main intact. Check PS before it starts lwIP
+    # and keep the static GEM0 address even when the BSP includes DHCP.
+    flags+=(-Wl,--wrap=outbyte -Wl,--wrap=main -Wl,--wrap=xemac_add -Wl,--wrap=dhcp_start)
     if [[ $mode == hvps_lab ]]; then
         flags+=(-DARAGATZ_HVPS_LAB=1)
         echo "HVPS SPI and manual cathode lab build. Use only with the HV module disconnected."

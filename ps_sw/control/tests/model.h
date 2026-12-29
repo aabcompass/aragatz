@@ -70,9 +70,14 @@ typedef uintptr_t UINTPTR;
 typedef intptr_t INTPTR;
 #define LWIP_IPV4 1
 #define LWIP_IPV6 0
+#ifndef LWIP_DHCP
 #define LWIP_DHCP 0
+#endif
 #define IP4_ADDR(p,a,b,c,d) (*(p)=((uint32_t)(a)<<24)|((uint32_t)(b)<<16)|((uint32_t)(c)<<8)|(uint32_t)(d))
-struct netif { int dummy; };
+struct netif { ip_addr_t ip_addr; };
+#if LWIP_DHCP
+err_t dhcp_start(struct netif *);
+#endif
 struct netif *xemac_add(struct netif *,ip_addr_t *,ip_addr_t *,ip_addr_t *,unsigned char *,UINTPTR);
 uint8_t Xil_In8(UINTPTR);
 uint16_t Xil_In16(UINTPTR);

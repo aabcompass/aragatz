@@ -7,8 +7,23 @@
 #include <stdio.h>
 #include <string.h>
 
-#if !LWIP_IPV4 || LWIP_IPV6 || LWIP_DHCP
-#error "Aragatz Control requires the static IPv4 echo project"
+#if !LWIP_IPV4 || LWIP_IPV6
+#error "Aragatz Control requires the IPv4-only echo project"
+#endif
+
+#if LWIP_DHCP
+#include "lwip/dhcp.h"
+static struct netif *control_netif;
+
+/* The Vitis echo main can call dhcp_start after netif_set_up. GEM0 already
+ * has its static address, so leave it in place and skip DHCP discovery.
+ * Preserve the BSP's normal behavior for any other interface. */
+extern __typeof__(dhcp_start) __real_dhcp_start;
+err_t __wrap_dhcp_start(struct netif *netif)
+{
+    if (netif && netif == control_netif) return ERR_OK;
+    return __real_dhcp_start(netif);
+}
 #endif
 
 static struct {
@@ -39,7 +54,11 @@ struct netif *__wrap_xemac_add(struct netif *netif, ip_addr_t *ip, ip_addr_t *ma
     IP4_ADDR(mask, 255, 255, 255, 0);
     IP4_ADDR(gateway, 192, 168, 7, 1);
     memcpy(mac, address.mac, sizeof address.mac);
-    return __real_xemac_add(netif, ip, mask, gateway, mac, base);
+    struct netif *added = __real_xemac_add(netif, ip, mask, gateway, mac, base);
+#if LWIP_DHCP
+    control_netif = added;
+#endif
+    return added;
 }
 
 void append_identity(char *out)

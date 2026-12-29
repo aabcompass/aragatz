@@ -976,6 +976,13 @@ int main(void){
     ip_addr_t ip=0, mask=0, gateway=0;
     unsigned char mac[6]={0};
     assert(xemac_add(&netif,&ip,&mask,&gateway,mac,PLATFORM_EMAC_BASEADDR)==&netif);
+#if LWIP_DHCP
+    /* Same order as the Vitis echo main. Only GEM0 bypasses DHCP. */
+    assert(dhcp_start(&netif)==ERR_OK);
+    struct netif other={.ip_addr=ip};
+    assert(dhcp_start(&other)==ERR_OK && !other.ip_addr);
+#endif
+    assert(ip && netif.ip_addr==ip);
     void *start=mmap((void*)(UINTPTR)FIRST_POOL,channel_count*POOL_SIZE,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED_NOREPLACE,-1,0);
     assert(start==(void*)(UINTPTR)FIRST_POOL);
     GREG(GEN_VERSION)=ARAGATZ_IP_VERSION;
