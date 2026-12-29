@@ -7,7 +7,7 @@ import sqlite3
 import sys
 import time
 import uuid
-from board_protocol import CAP_MAX_FRAMES, request
+from board_protocol import CAP_MAX_FRAMES, reboot, request
 from bank_toc import bank_toc, format_toc
 
 
@@ -375,7 +375,12 @@ Use ./host/aragatz-read -h for data transfer and file rotation.""",
                         "and HP0 diagnostics (default: %(default)s seconds).")
     p.add_argument("--json", action="store_true", help="Print the result as JSON.")
     groups = subcommands(p, "group")
-    command(groups, "info", "Show board ID, firmware, protocol and channel count.")
+    command(groups, "info", "Show board ID, firmware, channels, IP, MAC and SD status.")
+    command(groups, "reboot", "Request a Zynq system reset from 192.168.7.2.", """\
+Stage the intended BIT and ELF on TFTP first. Ensure HV is off independently.
+Stop Capture and the generator, drain all banks and stop the reader.
+The client confirms once. Verify the next boot in the TFTP log.
+On a JTAG-only bench the board can require a new cold load.""")
     command(groups, "devices", "List devices, IP versions and supported operations.")
     command(groups, "status", "Show device status, bank states and errors.")
     capture_commands(groups)
@@ -422,6 +427,7 @@ def execute(args):
     def call(*tokens):
         return request(args.board,args.port,args.timeout,tokens)
     group, op = args.group,getattr(args,"op",None)
+    if group == "reboot": return reboot(args.board, args.port, args.timeout)
     if op is None: return call(group)
     if group == "hvps":
         tail = []
@@ -518,4 +524,4 @@ def main():
 
 if __name__=="__main__":
     try: main()
-    except (ValueError,OSError,EOFError,sqlite3.Error) as exc: sys.exit(f"aragatz: {exc}")
+    except (ValueError,OSError,EOFError,RuntimeError,sqlite3.Error) as exc: sys.exit(f"aragatz: {exc}")

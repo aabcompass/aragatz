@@ -212,6 +212,7 @@ static const char *dispatch(unsigned n,char **a,char *out)
     if (n==1 && IS(a[0],"info")) {
         APPEND(" board=1 protocol=2 firmware=control-" CONTROL_VERSION " channels=%u",(unsigned)channel_count);
         if (!control_ready()) APPEND(" mode=diagnostic");
+        append_identity(out);
         return NULL;
     }
     if (n==2 && IS(a[0],"diag") && IS(a[1],"ps")) { diag_ps(out); return NULL; }

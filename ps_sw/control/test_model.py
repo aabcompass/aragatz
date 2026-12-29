@@ -25,10 +25,11 @@ class ModelTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             include = Path(tmp)
             (include / "lwip").mkdir()
+            (include / "netif").mkdir()
             # All simulated BSP declarations live in a single guarded header.
             for name in ("board_layout.h", "platform_config.h", "xparameters.h", "xil_io.h",
                          "xtime_l.h", "xil_cache.h", "xil_printf.h", "lwip/tcp.h",
-                         "lwip/udp.h", "lwip/pbuf.h"):
+                         "lwip/opt.h", "netif/xadapter.h", "lwip/udp.h", "lwip/pbuf.h"):
                 (include / name).write_text('#include "model.h"\n')
             exe = include / "model"
             subprocess.run([
@@ -38,8 +39,10 @@ class ModelTest(unittest.TestCase):
                 "-I", str(include), "-I", str(APP), "-I", str(APP/"tests"),
                 "-I", str(APP.parent/"baremetal/include"), str(APP/"tests/model.c"),
                 *(str(APP/name) for name in ("banks.c", "commands.c", "diag.c", "hvps.c",
-                                             "hvps_service.c", "ps_startup.c", "network.c", "debug.c")),
-                "-Wl,--wrap=main,--defsym,__aragatz_capture_base=0x10000000,"
+                                             "hvps_service.c", "ps_startup.c", "network.c", "debug.c",
+                                             "uenv.c", "sd_reader.c", "identity.c", "reboot.c",
+                                             "tests/identity.c")),
+                "-Wl,--wrap=main,--wrap=xemac_add,--defsym,__aragatz_capture_base=0x10000000,"
                 f"--defsym,__aragatz_capture_limit={((1 + channels) << 28):#x}",
                 "-o", str(exe)], check=True)
             cases = ["exp", "dac", "restore", "cathode"] if lab else ["normal"]
@@ -48,6 +51,9 @@ class ModelTest(unittest.TestCase):
                               "throttle", "width", "layout"])
             elif channels == 3:
                 cases.append("width2")
+            else:
+                cases.extend(["net103", "net42", "net2", "net_bad", "net_no_file", "net_io",
+                              "net_power", "net_chain", "net_size", "reboot"])
             for case in cases:
                 with self.subTest(case=case):
                     subprocess.run([str(exe)], env=dict(os.environ, AR_MODEL_CASE=case),

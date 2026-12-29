@@ -9,7 +9,7 @@ typedef err_t (*recvfn)(void*,struct tcp_pcb*,struct pbuf*,err_t);
 typedef err_t (*sentfn)(void*,struct tcp_pcb*,u16_t);
 typedef err_t (*acceptfn)(void*,struct tcp_pcb*,err_t);
 typedef void (*errfn)(void*,err_t);
-struct tcp_pcb {recvfn recv;sentfn sent;errfn err;acceptfn accept;void *arg;};
+struct tcp_pcb {recvfn recv;sentfn sent;errfn err;acceptfn accept;void *arg;uint32_t remote_ip;};
 enum {ERR_OK=0,ERR_MEM=-1,ERR_BUF=-2,ERR_ABRT=-13,TCP_WRITE_FLAG_COPY=1};
 #define IP_ADDR_ANY 0
 #define tcp_arg(p,v) ((p)->arg=(v))
@@ -68,6 +68,19 @@ err_t udp_sendto(struct udp_pcb *,struct pbuf *,const ip_addr_t *,u16_t);
 #include <stdint.h>
 typedef uintptr_t UINTPTR;
 typedef intptr_t INTPTR;
+#define LWIP_IPV4 1
+#define LWIP_IPV6 0
+#define LWIP_DHCP 0
+#define IP4_ADDR(p,a,b,c,d) (*(p)=((uint32_t)(a)<<24)|((uint32_t)(b)<<16)|((uint32_t)(c)<<8)|(uint32_t)(d))
+struct netif { int dummy; };
+struct netif *xemac_add(struct netif *,ip_addr_t *,ip_addr_t *,ip_addr_t *,unsigned char *,UINTPTR);
+uint8_t Xil_In8(UINTPTR);
+uint16_t Xil_In16(UINTPTR);
+void Xil_Out8(UINTPTR,uint8_t);
+void Xil_Out16(UINTPTR,uint16_t);
+uint32_t sd_read32(UINTPTR);
+void sd_write32(UINTPTR, uint32_t);
+void check_identity(void);
 uint32_t Xil_In32(UINTPTR);
 void Xil_Out32(UINTPTR, uint32_t);
 #include <stdint.h>

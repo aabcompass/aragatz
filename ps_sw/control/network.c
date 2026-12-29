@@ -8,7 +8,7 @@
 #if !defined(PLATFORM_EMAC_BASEADDR) || !defined(XPAR_XEMACPS_0_BASEADDR) || PLATFORM_EMAC_BASEADDR != XPAR_XEMACPS_0_BASEADDR
 #error "Use the Aragatz echo BSP for GEM0"
 #endif
-enum phase { REQUEST, LINE, BODY, VERDICT };
+enum phase { REQUEST, LINE, BODY, VERDICT, CHALLENGE, CONFIRM, REBOOT_ACK };
 struct session {
     struct tcp_pcb *pcb;
     struct channel *source;
@@ -23,6 +23,19 @@ struct session {
 static struct session ctl,data;
 static unsigned turn;
 static int online, ready;
+/* One outstanding challenge, bound to the single TCP control connection. */
+static char ticket[25];
+static XTime reboot_since;
+
+static int reboot_pending(void)
+{
+    return ctl.pcb && (ctl.phase==CHALLENGE || ctl.phase==CONFIRM || ctl.phase==REBOOT_ACK);
+}
+
+static int reboot_expired(void)
+{
+    return now_ticks()-reboot_since >= 5ULL*COUNTS_PER_SECOND;
+}
 
 int control_ready(void) { return ready; }
 
@@ -70,8 +83,45 @@ static void next(struct session *s,uint32_t mask)
     }
     reply(s,"EMPTY",LINE);
 }
+static int reboot_request(struct session *s)
+{
+    static const char prepare[] = "reboot prepare ";
+    static const char confirm[] = "reboot confirm ";
+    ip_addr_t allowed;
+    IP4_ADDR(&allowed,192,168,7,2);
+    const char *error = NULL;
+    if (!ip_addr_cmp(&s->pcb->remote_ip,&allowed)) error="REBOOT_PEER";
+    else if (data.pcb) error="BUSY";
+    else if (s->phase==CONFIRM) {
+        if (reboot_expired() || s->acked!=s->header_size ||
+            strncmp(s->input,confirm,sizeof confirm-1) ||
+            strcmp(s->input+sizeof confirm-1,ticket)) error="REBOOT_CONFIRM";
+    } else if (strncmp(s->input,prepare,sizeof prepare-1) ||
+               strlen(s->input+sizeof prepare-1)!=16 ||
+               strspn(s->input+sizeof prepare-1,"0123456789abcdef")!=16) error="REBOOT_CONFIRM";
+    if (!error) error=reboot_check();
+    if (error) {
+        snprintf(s->header,sizeof s->header,"ERR %s",error);
+        reply(s,NULL,LINE);
+        return 1;
+    }
+    if (s->phase==CONFIRM) {
+        snprintf(s->header,sizeof s->header,"OK accepted=1 reboot=1 ticket=%s",ticket);
+        reply(s,NULL,REBOOT_ACK);
+    } else {
+        reboot_since=now_ticks();
+        snprintf(ticket,sizeof ticket,"%.16s%08x",s->input+sizeof prepare-1,(unsigned)reboot_since);
+        snprintf(s->header,sizeof s->header,"OK challenge=%s",ticket);
+        reply(s,NULL,CHALLENGE);
+    }
+    return 1;
+}
+
 static int process(struct session *s)
 {
+    if (s==&ctl && (s->phase==CONFIRM ||
+        (s->phase==REQUEST && (!strcmp(s->input,"reboot") || !strncmp(s->input,"reboot ",7)))))
+        return reboot_request(s);
     if(s->phase==REQUEST && s==&ctl) { command(s->input,s->header); reply(s,NULL,LINE); return 1; }
     if(s->phase==REQUEST) {
         uint32_t mask;
@@ -94,7 +144,9 @@ static int process(struct session *s)
 static err_t receive(void *arg,struct tcp_pcb *pcb,struct pbuf *p,err_t e)
 {
     struct session *s=arg;
-    if(!p) return s->phase==LINE || s->verified ? ERR_OK : drop(s);
+    if(!p) return s->phase==LINE || s->verified ||
+        (s->phase==REBOOT_ACK && s->acked==s->header_size) ? ERR_OK : drop(s);
+    if (s->phase==CHALLENGE || s->phase==REBOOT_ACK) { pbuf_free(p); return drop(s); }
     unsigned n=p->tot_len;
     int ok=e==ERR_OK && n<sizeof s->input-s->used &&
         pbuf_copy_partial(p,s->input+s->used,n,0)==n;
@@ -123,7 +175,7 @@ static err_t accept_peer(void *arg,struct tcp_pcb *pcb,err_t e)
 {
     struct session *s=arg;
     if(!pcb) return e;
-    if(e!=ERR_OK || s->pcb) { tcp_abort(pcb); return ERR_ABRT; }
+    if(e!=ERR_OK || s->pcb || (s==&data && reboot_pending())) { tcp_abort(pcb); return ERR_ABRT; }
     memset(s,0,sizeof *s); s->pcb=pcb; s->touched=now_ticks();
     tcp_arg(pcb,s); tcp_recv(pcb,receive); tcp_sent(pcb,sent); tcp_err(pcb,lost);
     return ERR_OK;
@@ -140,8 +192,9 @@ static void pump(struct session *s)
 {
     struct tcp_pcb *pcb=s->pcb;
     if(!pcb) return;
+    if (s==&ctl && reboot_pending() && reboot_expired()) { drop(s); return; }
     if(now_ticks()-s->touched>=120ULL*COUNTS_PER_SECOND) { drop(s); return; }
-    if(s->phase==REQUEST) return;
+    if(s->phase==REQUEST || s->phase==CONFIRM) return;
     if(s->phase==VERDICT && s->verified && s->acked==s->queued) {
         log_printf("run %s bank_lo=%u bytes=%u verified\r\n",s->bank->run,(unsigned)s->bank->seq,(unsigned)s->bank->bytes);
         acknowledge_bank(s->source);
@@ -169,13 +222,23 @@ static void pump(struct session *s)
         if(e!=ERR_OK && e!=ERR_MEM && e!=ERR_BUF) { drop(s); return; }
         if(e!=ERR_OK) return;
     }
-    if(s->phase==LINE && s->queued==total) {
+    if (s->phase==CHALLENGE && s->queued==total) s->phase=CONFIRM;
+    /* tcp_write only queues bytes. Keep tcp_sent attached through the
+     * final ACK and perform the reset here, outside the lwIP callback. */
+    int reboot = s->phase==REBOOT_ACK && s->acked==total;
+    if((s->phase==LINE || reboot) && s->queued==total) {
         tcp_arg(pcb,NULL); tcp_recv(pcb,NULL); tcp_sent(pcb,NULL); tcp_err(pcb,NULL);
-        if(tcp_close(pcb)==ERR_MEM) {
+        err_t result=tcp_close(pcb);
+        if(result!=ERR_OK) {
             tcp_arg(pcb,s); tcp_recv(pcb,receive); tcp_sent(pcb,sent); tcp_err(pcb,lost);
+            if(result!=ERR_MEM) drop(s);
             return;
         }
         s->pcb=NULL;
+        if (reboot) {
+            reboot_system();
+            xil_printf("System reset did not complete\r\n");
+        }
     }
 }
 void print_app_header(void) { xil_printf("Aragatz control v" CONTROL_VERSION ", science data v2\r\n"); }

@@ -48,7 +48,8 @@ err_t udp_sendto(struct udp_pcb *pcb,struct pbuf *p,const ip_addr_t *ip,u16_t po
     ++packets;
     return send_result;
 }
-void XTime_GetTime(XTime *t){static XTime time;*t=++time;}
+static XTime ticks;
+void XTime_GetTime(XTime *t){*t=++ticks;}
 void Xil_DCacheFlushRange(INTPTR addr, uint32_t n)
 {
     assert(addr >= FIRST_POOL && n && n <= WORK_BYTES && n % 128 == 0);
@@ -150,7 +151,15 @@ static uint32_t ps_read(UINTPTR a) {
     default: abort();
     }
 }
+static unsigned resets, reset_locked, slcr_locked=1, gem=0x1c;
 uint32_t Xil_In32(UINTPTR a) {
+    if (in_main) {
+        if (a==0xf8000000) return reset_locked;
+        if (a==0xf800000c) return slcr_locked;
+        if (a==XPAR_XEMACPS_0_BASEADDR) return gem;
+        if (a==0xf800012c || a==0xf8000150 || a==0xf8000218 ||
+            (a>=0xe0100000 && a<0xe0100100)) return sd_read32(a);
+    }
     if (a>=0xf8000000U) return ps_read(a);
     assert(in_main);
     ++pl_accesses;
@@ -200,7 +209,15 @@ static void capture_event(unsigned channel, unsigned index) {
 }
 static void event(unsigned index) { capture_event(0, index); }
 void Xil_Out32(UINTPTR a,uint32_t value) {
-    assert(in_main && a<0xf8000000U);
+    assert(in_main);
+    switch (a) {
+    case 0xf8000008: assert(value==0xdf0d && slcr_locked); slcr_locked=0; return;
+    case 0xf8000004: assert(value==0x767b && !slcr_locked); slcr_locked=1; return;
+    case 0xf8000200: assert(!gem && !slcr_locked && !reset_locked && value==1); ++resets; return;
+    case XPAR_XEMACPS_0_BASEADDR: gem=value; return;
+    }
+    if (a>=0xe0100000 && a<0xe0100100) { sd_write32(a,value); return; }
+    assert(a<0xf8000000U);
     ++pl_accesses;
 #if AR_HAVE_HVPS
     if (a >= 0x43c00000 && a < 0x43c30000) {
@@ -351,6 +368,7 @@ static void check_dac(void) {
     channels[0].used=1; cmd("hvps all configure dac 0","ERR BUSY"); channels[0].used=0;
     cmd("hvps 9,8,7,6,5,4,3,2,1 configure dac 9,8,7,6,5,4,3,2,1","OK accepted=1 id=1");
     assert(hvps_busy() && !started && writes==hv_writes);
+    assert(!strcmp(reboot_check(),"BUSY"));
     cmd("hvps all configure dac 0","ERR BUSY");
     cmd("diag hvps spi","ERR BUSY");
     cmd("diag hvps axi","ERR BUSY");
@@ -589,6 +607,110 @@ static void check_udp(void) {
 }
 static void open_data(struct tcp_pcb *peer){memset(peer,0,sizeof *peer);queued=closed=0;assert(ports[1].accept(ports[1].arg,peer,0)==0);}
 static void feed(struct tcp_pcb*p,const char*s){struct pbuf buf={strlen(s),(const unsigned char*)s};assert(p->recv(p->arg,p,&buf,0)==0);}
+static const char *prepare="reboot prepare 0123456789abcdef\n";
+static void open_ctl(struct tcp_pcb *p,unsigned peer)
+{
+    memset(p,0,sizeof *p);
+    IP4_ADDR(&p->remote_ip,192,168,7,peer);
+    queued=closed=0;
+    assert(ports[0].accept(ports[0].arg,p,ERR_OK)==ERR_OK);
+}
+static void reject_reboot(unsigned peer,const char *line,const char *expected)
+{
+    struct tcp_pcb p;
+    open_ctl(&p,peer);
+    feed(&p,line);
+    transfer_data();
+    tx[queued]=0;
+    assert(closed && !resets && !strcmp((char *)tx,expected));
+}
+static void challenge(struct tcp_pcb *p,char *confirm)
+{
+    open_ctl(p,2);
+    feed(p,prepare);
+    transfer_data();
+    assert(!closed && queued==38 && !memcmp(tx,"OK challenge=0123456789abcdef",29));
+    snprintf(confirm,64,"reboot confirm %.24s\n",tx+13);
+    p->sent(p->arg,p,queued);
+    queued=0;
+}
+static void check_reboot(void)
+{
+    struct tcp_pcb p, reader={0};
+    char confirm[64];
+    reject_reboot(3,prepare,"ERR REBOOT_PEER\n");
+    reject_reboot(2,"reboot\n","ERR REBOOT_CONFIRM\n");
+    reject_reboot(2,"reboot confirm whatever\n","ERR REBOOT_CONFIRM\n");
+    reset_locked=1;
+    reject_reboot(2,prepare,"ERR REBOOT_LOCKED\n");
+    reset_locked=0;
+    if (control_ready()) {
+        GREG(GEN_STATUS)=1;
+        reject_reboot(2,prepare,"ERR BUSY\n");
+        GREG(GEN_STATUS)=0;
+        channels[0].used=1;
+        assert(!strcmp(reboot_check(),"BUSY"));
+        channels[0].used=0;
+        open_data(&reader);
+        reject_reboot(2,prepare,"ERR BUSY\n");
+        reader.err(reader.arg,ERR_ABRT);
+    }
+    challenge(&p,confirm);
+    confirm[15]='f';
+    feed(&p,confirm);
+    transfer_data();
+    tx[queued]=0;
+    assert(!strcmp((char *)tx,"ERR REBOOT_CONFIRM\n") && closed && !resets);
+    challenge(&p,confirm);
+    ticks+=5ULL*COUNTS_PER_SECOND;
+    transfer_data();
+    assert(closed && !resets);
+    challenge(&p,confirm);
+    reset_locked=1;
+    feed(&p,confirm);
+    transfer_data();
+    tx[queued]=0;
+    assert(!strcmp((char *)tx,"ERR REBOOT_LOCKED\n") && closed && !resets);
+    reset_locked=0;
+    challenge(&p,confirm);
+    feed(&p,confirm);
+    transfer_data();
+    assert(queued && !closed && !resets);
+    p.err(p.arg,ERR_ABRT);
+    transfer_data();
+    assert(!resets);
+    challenge(&p,confirm);
+    feed(&p,confirm);
+    transfer_data();
+    ticks+=5ULL*COUNTS_PER_SECOND;
+    transfer_data();
+    assert(closed && !resets);
+    challenge(&p,confirm);
+    if (control_ready()) {
+        memset(&reader,0,sizeof reader);
+        assert(ports[1].accept(ports[1].arg,&reader,ERR_OK)==ERR_ABRT);
+        closed=0;
+    }
+    feed(&p,confirm);
+    throttle=1;
+    transfer_data();
+    assert(!queued && !closed && !resets);
+    transfer_data();
+    tx[queued]=0;
+    char expected[80];
+    snprintf(expected,sizeof expected,"OK accepted=1 reboot=1 ticket=%.25s",confirm+15);
+    assert(!strcmp((char *)tx,expected) && !resets && !closed);
+    p.sent(p.arg,&p,queued-1);
+    transfer_data();
+    assert(!resets && !closed);
+    p.sent(p.arg,&p,1);
+    assert(!resets && !closed);
+    assert(p.recv(p.arg,&p,NULL,ERR_OK)==ERR_OK);
+    transfer_data();
+    transfer_data();
+    assert(resets==1 && closed && slcr_locked && gem==0x1c);
+    puts("PASS: reboot gate, connection, timeout, full TCP ACK and reset fallback");
+}
 static void wait_write(void)
 {
     struct channel *c = &channels[0];
@@ -842,6 +964,7 @@ static void check_diagnostic_mode(void) {
     cmd("diag hp0 1","ERR PL_UNAVAILABLE");
     cmd("hvps all configure dac 0","ERR PL_UNAVAILABLE");
     for (int i=0; i<10; ++i) transfer_data();
+    check_reboot();
     assert(pl_accesses==accesses);
     printf("PASS: cached PS diagnostic, %s, no further PL access\n",why);
 }
@@ -849,12 +972,19 @@ static void check_diagnostic_mode(void) {
 int main(void){
     assert(slcr_reads==12 && !pl_accesses);
     in_main=1;
+    struct netif netif;
+    ip_addr_t ip=0, mask=0, gateway=0;
+    unsigned char mac[6]={0};
+    assert(xemac_add(&netif,&ip,&mask,&gateway,mac,PLATFORM_EMAC_BASEADDR)==&netif);
     void *start=mmap((void*)(UINTPTR)FIRST_POOL,channel_count*POOL_SIZE,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED_NOREPLACE,-1,0);
     assert(start==(void*)(UINTPTR)FIRST_POOL);
     GREG(GEN_VERSION)=ARAGATZ_IP_VERSION;
     for (unsigned i=0; i<channel_count; i++) registers[i][CAP_VERSION/4]=ARAGATZ_IP_VERSION;
     if (!strcmp(scenario(),"layout")) GREG(GEN_VERSION)=0;
     assert(!start_application());
+    check_identity();
+    if (!strncmp(scenario(),"net",3)) return 0;
+    if (!strcmp(scenario(),"reboot")) { assert(control_ready()); check_reboot(); return 0; }
     if (!control_ready()) { check_diagnostic_mode(); return 0; }
     assert(!strcmp(scenario(),"normal") || !strcmp(scenario(),"exp") ||
            !strcmp(scenario(),"dac") || !strcmp(scenario(),"restore") || !strcmp(scenario(),"cathode"));
@@ -863,7 +993,7 @@ int main(void){
         " fpga0_clk=0x00100500 throttle=0 fpga_rst=0x00000000 lvl_shftr=0xf");
     check_hvps();
 #if ARAGATZ_HVPS_LAB
-    cmd("info","OK board=1 protocol=2 firmware=control-3.6-lab channels=1");
+    cmd("info","OK board=1 protocol=2 firmware=control-3.7-lab channels=1");
     if (!strcmp(scenario(),"cathode")) check_cathode_start();
     else check_spi(scenario());
     return 0;
@@ -873,9 +1003,10 @@ int main(void){
         return 0;
     }
     check_udp();
-    cmd("info","OK board=1 protocol=2 firmware=control-3.6 channels=1");
+    cmd("info","OK board=1 protocol=2 firmware=control-3.7 channels=1");
     cmd("capture 2 start x","ERR NO_DEVICE");
     cmd("diag hp0 1","OK");cmd("gen start","ERR BUSY");
+    assert(!strcmp(reboot_check(),"BUSY"));
     cmd("diag hvps axi","ERR BUSY");
     for(int i=0;i<200;i++)transfer_data();
     cmd("diag status","OK state=pass");
@@ -887,6 +1018,7 @@ int main(void){
     cmd("reg write d1 MEM_ADDR 128","ERR FIELD");
     cmd("capture 1 configure N_FRAGMENTS 2 N_FRAMES 4","OK");
     cmd("capture 1 start 012345678901234567890123456789ab","OK");wait_write();
+    assert(!strcmp(reboot_check(),"BUSY"));
     cmd("capture 1 configure N_FRAGMENTS 3","ERR BUSY");event(0);event(1);transfer_data();
     wait_write();assert(channels[0].banks[0].state==READY);
     event(0);cmd("capture 1 stop","OK");transfer_data(); transfer_data();transfer_data();

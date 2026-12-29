@@ -30,7 +30,7 @@ if [[ $mode == control || $mode == hvps_lab ]]; then
     out="$root/build/$mode"
     name=aragatz_control
     # Keep the generated echo main intact. Check PS before it starts lwIP.
-    flags+=(-Wl,--wrap=outbyte -Wl,--wrap=main)
+    flags+=(-Wl,--wrap=outbyte -Wl,--wrap=main -Wl,--wrap=xemac_add)
     if [[ $mode == hvps_lab ]]; then
         flags+=(-DARAGATZ_HVPS_LAB=1)
         echo "HVPS SPI and manual cathode lab build. Use only with the HV module disconnected."

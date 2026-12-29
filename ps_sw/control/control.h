@@ -12,9 +12,9 @@
 #if !AR_HAVE_HVPS
 #error "HVPS lab diagnostics require an XSA and BSP with both HVPS windows"
 #endif
-#define CONTROL_VERSION "3.6-lab"
+#define CONTROL_VERSION "3.7-lab"
 #else
-#define CONTROL_VERSION "3.6"
+#define CONTROL_VERSION "3.7"
 #endif
 #define POOL_SIZE 0x10000000U
 #define MAX_BANK_BYTES (POOL_SIZE / 2U)
@@ -74,6 +74,9 @@ int layout_init(void);
 const char *ps_startup_error(void);
 int control_ready(void);
 void diag_ps(char *out);
+void append_identity(char *out);
+const char *reboot_check(void);
+void reboot_system(void);
 const char *validate_config(struct config cfg);
 const char *begin_run(struct channel *c, const char *token);
 void set_config(struct channel *c, struct config cfg);
