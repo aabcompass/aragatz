@@ -21,12 +21,14 @@ for file in "$bit" "$elf"; do
     fi
 done
 
-# Give the ELF its U-Boot filename locally so both files travel in one scp.
+# The exported BIT may be owner-only (0600). Stage both TFTP files with
+# read permissions and U-Boot filenames. Leave the local build untouched.
 tmp=$(mktemp -d)
-trap 'rm -f -- "$tmp/lwip_proj.elf"; rmdir -- "$tmp"' EXIT
-cp -- "$elf" "$tmp/lwip_proj.elf"
-opts=(-P "$PORT")
+trap 'rm -f -- "$tmp/design_1_wrapper.bit" "$tmp/lwip_proj.elf"; rmdir -- "$tmp"' EXIT
+install -m 0644 -- "$bit" "$tmp/design_1_wrapper.bit"
+install -m 0644 -- "$elf" "$tmp/lwip_proj.elf"
+opts=(-p -P "$PORT")
 if [[ -n "$JUMP" ]]; then
     opts+=(-J "$JUMP")
 fi
-scp "${opts[@]}" -- "$bit" "$tmp/lwip_proj.elf" "$SERVER:/tftpboot/"
+scp "${opts[@]}" -- "$tmp/design_1_wrapper.bit" "$tmp/lwip_proj.elf" "$SERVER:/tftpboot/"
