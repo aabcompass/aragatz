@@ -228,9 +228,12 @@ static const char *dispatch(unsigned n,char **a,char *out)
         }
         if (devices) APPEND(" capture_ops=config,configure,start,stop,trigger,status,stats,clear-errors,clear-stats gen_ops=config,configure,start,stop,pause,resume,status,stats,clear-stats");
 #if ARAGATZ_HVPS_LAB
-        if (devices) APPEND(" hvps_diag=read,axi,spi,expanders,snapshot hvps_ops=status,config,configure hvps_fields=dac,cathode");
+        if (devices) APPEND(" hvps_diag=read,axi,spi,expanders,snapshot,gpio hvps_ops=status,config,configure hvps_fields=dac,cathode");
 #elif AR_HAVE_HVPS
-        if (devices) APPEND(" hvps_diag=read,axi,expanders,snapshot");
+        if (devices) APPEND(" hvps_diag=read,axi,expanders,snapshot,gpio");
+#endif
+#if AR_HAVE_HVPS
+        if (devices) APPEND(" hvps_ec_mask=0x%03x",(unsigned)ARAGATZ_HVPS_EC_MASK);
 #endif
         return NULL;
     }
@@ -295,6 +298,7 @@ static const char *dispatch(unsigned n,char **a,char *out)
         if (n==3 && IS(a[2],"axi")) return diag_hvps(1,out);
         if (n==3 && IS(a[2],"expanders")) return diag_hvps_expanders(0,out);
         if (n==3 && IS(a[2],"snapshot")) return diag_hvps_expanders(1,out);
+        if (n==3 && IS(a[2],"gpio")) return diag_hvps_gpio(out);
         if (n==3 && IS(a[2],"spi")) {
 #if ARAGATZ_HVPS_LAB
             return diag_hvps_spi(out);

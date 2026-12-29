@@ -126,38 +126,50 @@ const char *diag_hvps_spi(char *out)
 }
 #endif
 
+enum {
+    EXP_CHIPS = 3, MCP_IODIR = 0x00, MCP_IPOL = 0x01, MCP_GPINTEN = 0x02,
+    MCP_IOCON = 0x05, MCP_INTF = 0x07, MCP_GPIO = 0x09
+};
+
+static const char *exp_read(const struct spi_session *s, unsigned chip,
+                            unsigned addr, uint8_t *value)
+{
+    unsigned opcode = 0x41U + 2U*chip;
+    uint32_t data[3] = {(opcode << 16) | (addr << 8) | 0xffU, 0, 0};
+    const char *error = spi_frame(s, 1, data, NULL);
+    if (!error) *value = Xil_In32(HK_BASE + HK_DATAOUT) & 0xffU;
+    return error;
+}
+
 const char *diag_hvps_expanders(int snapshot, char *out)
 {
     /* The first two entries preserve the Control 3.8 expanders request.
      * Exclude INTCAP (0x08) and GPIO (0x09), which clear interrupts.
      * Each address gets its own read frame, independent of IOCON.SEQOP. */
     static const struct { unsigned addr; const char *name; } regs[] = {
-        {0x00, "iodir"}, {0x05, "iocon"}, {0x01, "ipol"},
-        {0x02, "gpinten"}, {0x03, "defval"}, {0x04, "intcon"},
-        {0x06, "gppu"}, {0x07, "intf"}, {0x0a, "olat"}
+        {MCP_IODIR, "iodir"}, {MCP_IOCON, "iocon"}, {MCP_IPOL, "ipol"},
+        {MCP_GPINTEN, "gpinten"}, {0x03, "defval"}, {0x04, "intcon"},
+        {0x06, "gppu"}, {MCP_INTF, "intf"}, {0x0a, "olat"}
     };
-    enum { CHIPS = 3, REG_COUNT = sizeof regs / sizeof regs[0] };
+    enum { REG_COUNT = sizeof regs / sizeof regs[0] };
     const unsigned count = snapshot ? REG_COUNT : 2;
-    uint8_t value[CHIPS][REG_COUNT];
+    uint8_t value[EXP_CHIPS][REG_COUNT];
     struct spi_session s;
     const char *error = spi_begin(&s);
     if (error) return error;
-    for (unsigned chip=0; chip<CHIPS; ++chip) {
-        unsigned opcode = 0x41U + 2U*chip;
+    for (unsigned chip=0; chip<EXP_CHIPS; ++chip) {
         for (unsigned i=0; i<count; ++i) {
-            uint32_t data[3] = {(opcode << 16) | (regs[i].addr << 8) | 0xffU, 0, 0};
-            error = spi_frame(&s, 1, data, NULL);
+            error = exp_read(&s, chip, regs[i].addr, &value[chip][i]);
             if (error) return spi_end(&s, error);
-            value[chip][i] = Xil_In32(HK_BASE + HK_DATAOUT) & 0xffU;
         }
     }
     error = spi_end(&s, NULL);
     if (error) return error;
 
-    int n = snprintf(out, RESPONSE_SIZE, "OK frames=%u restored=1", CHIPS*count);
+    int n = snprintf(out, RESPONSE_SIZE, "OK frames=%u restored=1", EXP_CHIPS*count);
     if (n < 0 || (size_t)n >= RESPONSE_SIZE) return "RESPONSE_SIZE";
     size_t used = (size_t)n;
-    for (unsigned chip=0; chip<CHIPS; ++chip) {
+    for (unsigned chip=0; chip<EXP_CHIPS; ++chip) {
         for (unsigned i=0; i<count; ++i) {
             n = snprintf(out+used, RESPONSE_SIZE-used, " exp%u_%s=0x%02x",
                          chip+1, regs[i].name, (unsigned)value[chip][i]);
@@ -167,6 +179,88 @@ const char *diag_hvps_expanders(int snapshot, char *out)
     }
     n = snprintf(out+used, RESPONSE_SIZE-used, " hvon=unknown hvok=unknown");
     if (n < 0 || (size_t)n >= RESPONSE_SIZE-used) return "RESPONSE_SIZE";
+    return NULL;
+}
+
+struct gpio_sample {
+    uint8_t iodir, ipol, gpio;
+};
+
+static const char *gpio_check(const struct spi_session *s, unsigned chip,
+                              struct gpio_sample *sample)
+{
+    uint8_t iocon, enabled, pending;
+    const char *error = exp_read(s, chip, MCP_IOCON, &iocon);
+    if (error) return error;
+    /* Require hardware addressing and open drain on the shared INTR line.
+     * Reserved bits must read zero. Reject a stuck MISO in either state. */
+    if ((iocon & 0x0cU) != 0x0cU || (iocon & 0xc1U)) return "HVPS_GPIO_IOCON";
+    error = exp_read(s, chip, MCP_IODIR, &sample->iodir);
+    if (!error) error = exp_read(s, chip, MCP_IPOL, &sample->ipol);
+    if (!error) error = exp_read(s, chip, MCP_GPINTEN, &enabled);
+    if (error) return error;
+    if (enabled) return "HVPS_GPIO_IRQ_ENABLED";
+    error = exp_read(s, chip, MCP_INTF, &pending);
+    if (error) return error;
+    return pending ? "HVPS_GPIO_PENDING" : NULL;
+}
+
+static const char *pin_level(const struct gpio_sample *sample, unsigned bit)
+{
+    unsigned mask = 1U << bit;
+    /* Undo input inversion only for inputs. Keep output readback distinct. */
+    if (sample->iodir & mask) return ((sample->gpio ^ sample->ipol) & mask) ? "in1" : "in0";
+    return (sample->gpio & mask) ? "out1" : "out0";
+}
+
+const char *diag_hvps_gpio(char *out)
+{
+    struct gpio_sample samples[EXP_CHIPS];
+    struct spi_session s;
+    const char *error = spi_begin(&s);
+    if (error) return error;
+    if (!(Xil_In32(HK_BASE + HK_INTR_LEVEL) & 1U)) return "HVPS_INTR_ACTIVE";
+
+    /* GPIO acknowledges an interrupt. Check ALL addresses before the first
+     * GPIO read, without relying on a previous snapshot or the wiring mask. */
+    for (unsigned chip=0; chip<EXP_CHIPS; ++chip) {
+        error = gpio_check(&s, chip, &samples[chip]);
+        if (error) return spi_end(&s, error);
+    }
+    for (unsigned chip=0; chip<EXP_CHIPS; ++chip) {
+        if (!(Xil_In32(HK_BASE + HK_INTR_LEVEL) & 1U))
+            return spi_end(&s, "HVPS_INTR_ACTIVE");
+        error = exp_read(&s, chip, MCP_GPIO, &samples[chip].gpio);
+        if (error) return spi_end(&s, error);
+    }
+    if (!(Xil_In32(HK_BASE + HK_INTR_LEVEL) & 1U)) error = "HVPS_INTR_ACTIVE";
+    error = spi_end(&s, error);
+    if (error) return error;
+
+    const unsigned connected = ARAGATZ_HVPS_EC_MASK;
+    int n = snprintf(out, RESPONSE_SIZE, "OK frames=18 restored=1 hvps_ec_mask=0x%03x", connected);
+    if (n < 0 || (size_t)n >= RESPONSE_SIZE) return "RESPONSE_SIZE";
+    size_t used = (size_t)n;
+    for (unsigned chip=0; chip<EXP_CHIPS; ++chip) {
+        const struct gpio_sample *v = &samples[chip];
+        unsigned id = chip+1;
+        n = snprintf(out+used, RESPONSE_SIZE-used,
+                     " exp%u_gpio=0x%02x exp%u_iodir=0x%02x exp%u_ipol=0x%02x",
+                     id, (unsigned)v->gpio, id, (unsigned)v->iodir, id, (unsigned)v->ipol);
+        if (n < 0 || (size_t)n >= RESPONSE_SIZE-used) return "RESPONSE_SIZE";
+        used += (size_t)n;
+    }
+    for (unsigned ec=0; ec<HVPS_ECS; ++ec) {
+        const struct gpio_sample *v = &samples[ec/3];
+        unsigned bit = 2*(ec%3);
+        if (connected & (1U << ec))
+            n = snprintf(out+used, RESPONSE_SIZE-used, " ec%u_hvon_pin=%s ec%u_hvok_pin=%s",
+                         ec+1, pin_level(v, bit), ec+1, pin_level(v, bit+1));
+        else
+            n = snprintf(out+used, RESPONSE_SIZE-used, " ec%u=not_connected", ec+1);
+        if (n < 0 || (size_t)n >= RESPONSE_SIZE-used) return "RESPONSE_SIZE";
+        used += (size_t)n;
+    }
     return NULL;
 }
 
@@ -292,6 +386,12 @@ const char *diag_hvps(int test_axi, char *out)
     return NULL;
 }
 #else
+const char *diag_hvps_gpio(char *out)
+{
+    (void)out;
+    return "HVPS_UNAVAILABLE";
+}
+
 const char *diag_hvps_expanders(int snapshot, char *out)
 {
     (void)snapshot;

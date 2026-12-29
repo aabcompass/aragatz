@@ -12,9 +12,18 @@
 #if !AR_HAVE_HVPS
 #error "HVPS lab diagnostics require an XSA and BSP with both HVPS windows"
 #endif
-#define CONTROL_VERSION "3.9-lab"
+#define CONTROL_VERSION "3.10-lab"
 #else
-#define CONTROL_VERSION "3.9"
+#define CONTROL_VERSION "3.10"
+#endif
+
+/* Physical wiring for the GPIO diagnostic only. Bit 0 is EC1. */
+#define HVPS_ECS 9
+#ifndef ARAGATZ_HVPS_EC_MASK
+#define ARAGATZ_HVPS_EC_MASK (ARAGATZ_HVPS_LAB ? 0x000U : 0x1c0U)
+#endif
+#if ARAGATZ_HVPS_EC_MASK < 0 || ARAGATZ_HVPS_EC_MASK >= (1U << HVPS_ECS)
+#error "HVPS EC mask must fit EC1..EC9"
 #endif
 #define POOL_SIZE 0x10000000U
 #define MAX_BANK_BYTES (POOL_SIZE / 2U)
@@ -92,8 +101,8 @@ const char *diag_start(struct channel *c);
 void diag_status(char *out);
 const char *diag_hvps(int test_axi, char *out);
 const char *diag_hvps_expanders(int snapshot, char *out);
+const char *diag_hvps_gpio(char *out);
 #if ARAGATZ_HVPS_LAB
-#define HVPS_ECS 9
 const char *diag_hvps_spi(char *out);
 const char *hvps_spi_ready(void);
 const char *hvps_dac_frame(unsigned row, const uint16_t dac[HVPS_ECS]);

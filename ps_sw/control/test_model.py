@@ -24,7 +24,10 @@ class ModelTest(unittest.TestCase):
     def test_hvps_lab(self):
         self.run_controller(1, lab=True, dhcp=True)
 
-    def run_controller(self, channels, lab=False, dhcp=False):
+    def test_gpio_all_channels(self):
+        self.run_controller(1, mask=0x1ff)
+
+    def run_controller(self, channels, lab=False, dhcp=False, mask=None):
         with tempfile.TemporaryDirectory() as tmp:
             include = Path(tmp)
             (include / "lwip").mkdir()
@@ -38,6 +41,7 @@ class ModelTest(unittest.TestCase):
             subprocess.run([
                 "cc", "-Wall", "-Wextra", "-Werror", "-O2", "-no-pie", "-DARAGATZ_HOST_TEST",
                 f"-DLWIP_DHCP={int(dhcp)}",
+                *([f"-DARAGATZ_HVPS_EC_MASK={mask:#x}"] if mask is not None else []),
                 *(["-DARAGATZ_TEST_THREE"] if channels == 3 else []),
                 *(["-DARAGATZ_HVPS_LAB=1"] if lab else []),
                 "-I", str(include), "-I", str(APP), "-I", str(APP/"tests"),
@@ -60,7 +64,9 @@ class ModelTest(unittest.TestCase):
                               "net103", "net42", "net2", "net_bad", "net_no_file", "net_io",
                               "net_power", "net_chain", "net_size", "reboot"])
             if channels == 1:
-                cases.extend(["snapshot_timeout", "snapshot_restore"])
+                cases.extend(["snapshot_timeout", "snapshot_restore", "gpio", "gpio_timeout", "gpio_restore"])
+            if mask is not None:
+                cases = ["gpio"]
             for case in cases:
                 with self.subTest(case=case):
                     subprocess.run([str(exe)], env=dict(os.environ, AR_MODEL_CASE=case),

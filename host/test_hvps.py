@@ -59,6 +59,8 @@ class HvpsTest(unittest.TestCase):
     def test_explicit_mode_only(self):
         for invalid in (["--axi","--spi"], ["--spi","--expanders"], ["--axi","--expanders"],
                         ["--snapshot","--axi"], ["--snapshot","--spi"], ["--snapshot","--expanders"],
+                        ["--gpio","--axi"], ["--gpio","--spi"], ["--gpio","--expanders"],
+                        ["--gpio","--snapshot"], ["--gpio","0x09"], ["--gp"],
                         ["--snapshot","0x09"], ["--sp"], ["--exp"], ["--snap"]):
             result = subprocess.run([sys.executable, str(CLI), "--board", "127.0.0.1",
                                      "diag", "hvps", *invalid], capture_output=True, timeout=4)
@@ -94,6 +96,26 @@ class HvpsTest(unittest.TestCase):
         self.assertEqual(json.loads(out), expected)
         for error in ("SYNTAX", "BUSY", "HVPS_EXP_TIMEOUT", "HVPS_SPI_RESTORE"):
             code, out, err = self.exchange(["--snapshot"], request, f"ERR {error}\n".encode())
+            self.assertNotEqual(code, 0)
+            self.assertFalse(out)
+            self.assertIn(error, err)
+
+    def test_gpio(self):
+        request = b"diag hvps gpio\n"
+        reply = (b"OK frames=18 restored=1 hvps_ec_mask=0x1c0"
+                 b" exp1_gpio=0x2a exp1_iodir=0x2a exp1_ipol=0x00"
+                 b" exp2_gpio=0x00 exp2_iodir=0x2a exp2_ipol=0x00"
+                 b" exp3_gpio=0x22 exp3_iodir=0x2a exp3_ipol=0x00"
+                 b" ec1=not_connected ec2=not_connected ec3=not_connected"
+                 b" ec4=not_connected ec5=not_connected ec6=not_connected"
+                 b" ec7_hvon_pin=out0 ec7_hvok_pin=in1 ec8_hvon_pin=out0 ec8_hvok_pin=in0"
+                 b" ec9_hvon_pin=out0 ec9_hvok_pin=in1\n")
+        code, out, err = self.exchange(["--gpio"], request, reply)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out), dict(field.split("=") for field in reply.decode().split()[1:]))
+        for error in ("SYNTAX", "HVPS_INTR_ACTIVE", "HVPS_GPIO_IOCON", "HVPS_GPIO_IRQ_ENABLED",
+                      "HVPS_GPIO_PENDING", "HVPS_EXP_UNCONFIRMED", "HVPS_SPI_RESTORE"):
+            code, out, err = self.exchange(["--gpio"], request, f"ERR {error}\n".encode())
             self.assertNotEqual(code, 0)
             self.assertFalse(out)
             self.assertIn(error, err)

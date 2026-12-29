@@ -78,6 +78,8 @@ static unsigned hv_reads, hv_writes, fail_write;
 static uint32_t hk[8] = {0, 0, 0xfffffffeU, 0, 0x1234, 0, 0x56, 0x78};
 static unsigned started, remaining, skip_frame, stuck_frame, bad_setup, bad_restore;
 static uint32_t frames[27][4];
+static unsigned gpio_model, intr_after;
+static uint8_t mcp[3][10];
 #if ARAGATZ_HVPS_LAB
 static unsigned cath_writes, cath_offset[8], cath_fail;
 static uint32_t cath_value[8];
@@ -86,8 +88,15 @@ static uint32_t spi_read(unsigned offset) {
 #if !ARAGATZ_HVPS_LAB
     assert(offset!=24 && offset!=28);
 #endif
+    if (offset==12 && intr_after && started>=intr_after) return 0xfffffffeU;
     if (offset==20) {
         assert(!remaining && (hk[2]&1) && started);
+        if (gpio_model) {
+            unsigned opcode=hk[4]>>16, addr=(hk[4]>>8)&255;
+            assert((opcode==0x41 || opcode==0x43 || opcode==0x45) && (hk[4]&255)==255);
+            assert(addr<10 && addr!=8);
+            return 0xffffff00U | mcp[(opcode-0x41)/2][addr];
+        }
         return 0xffffffa0U + started;
     }
     if (offset==4) {
@@ -304,11 +313,16 @@ static void check_hvps(void) {
 #endif
 #if AR_HAVE_HVPS
 #if ARAGATZ_HVPS_LAB
-    assert(strstr(devices," hvps_diag=read,axi,spi,expanders,snapshot hvps_ops="));
+    assert(strstr(devices," hvps_diag=read,axi,spi,expanders,snapshot,gpio hvps_ops="));
 #else
-    const char *caps=strstr(devices," hvps_diag=");
-    assert(caps && !strcmp(caps," hvps_diag=read,axi,expanders,snapshot"));
+    assert(strstr(devices," hvps_diag=read,axi,expanders,snapshot,gpio hvps_ec_mask="));
+    assert(!strstr(devices," hvps_ops="));
 #endif
+    char mask[40];
+    snprintf(mask,sizeof mask," hvps_ec_mask=0x%03x",(unsigned)ARAGATZ_HVPS_EC_MASK);
+    assert(strstr(devices,mask));
+    cmd("diag hvps gpio 0x09","ERR SYNTAX");
+    cmd("diag hvps gpio snapshot","ERR SYNTAX");
     cmd("diag hvps expanders 0x400000","ERR SYNTAX");
     cmd("diag hvps snapshot 0x09","ERR SYNTAX");
     cmd("diag hvps snapshot gpio","ERR SYNTAX");
@@ -337,14 +351,102 @@ static void check_hvps(void) {
     fail_write=0;
     puts("PASS: HVPS read masks, scratch test, readback and restore failures");
 #else
-    assert(!strstr(devices,"hvps_diag="));
+    assert(!strstr(devices,"hvps_diag=") && !strstr(devices,"hvps_ec_mask="));
     cmd("diag hvps","ERR HVPS_UNAVAILABLE");
     cmd("diag hvps axi","ERR HVPS_UNAVAILABLE");
     cmd("diag hvps expanders","ERR HVPS_UNAVAILABLE");
     cmd("diag hvps snapshot","ERR HVPS_UNAVAILABLE");
+    cmd("diag hvps gpio","ERR HVPS_UNAVAILABLE");
 #endif
 }
 #if AR_HAVE_HVPS
+static void gpio_fixture(void) {
+    gpio_model=1;
+    hk[3]=0xffffffffU;
+    for (unsigned chip=0; chip<3; ++chip) {
+        mcp[chip][0]=0x2a;
+        mcp[chip][5]=0x3c;
+    }
+    mcp[0][9]=0x2a;
+    mcp[1][9]=0x00;
+    mcp[2][9]=0x22;
+}
+
+/* Validate all STARTs, including those for which READY was never confirmed. */
+static void gpio_run(const char *expected, unsigned count) {
+    uint32_t original[8];
+    memcpy(original,hk,sizeof hk);
+    char line[]="diag hvps gpio", out[RESPONSE_SIZE];
+    started=0;
+    command(line,out);
+    assert(started==count && !memcmp(original,hk,sizeof hk));
+    const unsigned addr[]={5,0,1,2,7};
+    for (unsigned i=0; i<count; ++i) {
+        unsigned chip=i<15 ? i/5 : i-15, reg=i<15 ? addr[i%5] : 9;
+        assert(frames[i][0]==1 && frames[i][1]==(0x4100ffU+chip*0x20000U+reg*256U));
+        assert(frames[i][2]==(ARAGATZ_HVPS_LAB ? 0 : original[6]));
+        assert(frames[i][3]==(ARAGATZ_HVPS_LAB ? 0 : original[7]));
+    }
+    if (expected) {
+        assert(!strcmp(out,expected));
+        return;
+    }
+    char header[100];
+    snprintf(header,sizeof header,"OK frames=18 restored=1 hvps_ec_mask=0x%03x ",
+             (unsigned)ARAGATZ_HVPS_EC_MASK);
+    assert(!strncmp(out,header,strlen(header)));
+    assert(strstr(out," exp1_gpio=0x2a exp1_iodir=0x2a exp1_ipol=0x00"
+                      " exp2_gpio=0x00 exp2_iodir=0x2a exp2_ipol=0x00"));
+    int mixed=mcp[2][1]!=0;
+    assert(strstr(out,mixed ? " exp3_gpio=0x3c exp3_iodir=0x27 exp3_ipol=0x2d" :
+                              " exp3_gpio=0x22 exp3_iodir=0x2a exp3_ipol=0x00"));
+    const char *on[]={"out0","out0","out0","out0","out0","out0","out0","out0","out0"};
+    const char *ok[]={"in1","in1","in1","in0","in0","in0","in1","in0","in1"};
+    if (mixed) {
+        on[6]="in1"; ok[6]="in0";
+        on[7]="in0"; ok[7]="out1";
+        on[8]="out1"; ok[8]="in0";
+    }
+    for (unsigned k=0; k<9; ++k) {
+        char pair[80], absent[32], prefix[32];
+        snprintf(pair,sizeof pair," ec%u_hvon_pin=%s ec%u_hvok_pin=%s",k+1,on[k],k+1,ok[k]);
+        snprintf(absent,sizeof absent," ec%u=not_connected",k+1);
+        snprintf(prefix,sizeof prefix," ec%u_",k+1);
+        if (ARAGATZ_HVPS_EC_MASK & (1U<<k)) assert(strstr(out,pair) && !strstr(out,absent));
+        else assert(strstr(out,absent) && !strstr(out,prefix));
+    }
+}
+
+static void check_gpio(void) {
+    gpio_fixture();
+    unsigned writes=hv_writes;
+    hk[3]=0xfffffffeU; gpio_run("ERR HVPS_INTR_ACTIVE",0); hk[3]=0xffffffffU;
+    GREG(GEN_STATUS)=1; gpio_run("ERR BUSY",0); GREG(GEN_STATUS)=0;
+    channels[0].used=1; gpio_run("ERR BUSY",0); channels[0].used=0;
+    hk[0]=1; gpio_run("ERR HVPS_SPI_BUSY",0); hk[0]=0;
+    assert(hv_writes==writes);
+    for (unsigned chip=0; chip<3; ++chip) {
+        const unsigned invalid[]={0x00,0xff,0x34,0x38};
+        for (unsigned j=0; j<sizeof invalid/sizeof invalid[0]; ++j) {
+            mcp[chip][5]=invalid[j];
+            gpio_run("ERR HVPS_GPIO_IOCON",chip*5+1);
+        }
+        mcp[chip][5]=0x3c;
+        mcp[chip][2]=0x80; gpio_run("ERR HVPS_GPIO_IRQ_ENABLED",chip*5+4); mcp[chip][2]=0;
+        mcp[chip][7]=0x01; gpio_run("ERR HVPS_GPIO_PENDING",chip*5+5); mcp[chip][7]=0;
+    }
+    for (intr_after=15; intr_after<=18; ++intr_after)
+        gpio_run("ERR HVPS_INTR_ACTIVE",intr_after);
+    intr_after=0;
+    for (skip_frame=1; skip_frame<=18; ++skip_frame)
+        gpio_run("ERR HVPS_EXP_UNCONFIRMED",skip_frame);
+    skip_frame=0;
+    gpio_run(NULL,18);
+    mcp[2][0]=0x27; mcp[2][1]=0x2d; mcp[2][9]=0x3c;
+    gpio_run(NULL,18);
+    puts("PASS: GPIO preflight on all chips, INTR, 18 reads, EC wiring, pin direction and inversion");
+}
+
 static void check_snapshot(void) {
     const char *test="diag hvps snapshot";
     uint32_t original[8];
@@ -451,6 +553,7 @@ static void check_dac(void) {
     cmd("diag hvps axi","ERR BUSY");
     cmd("diag hvps expanders","ERR BUSY");
     cmd("diag hvps snapshot","ERR BUSY");
+    cmd("diag hvps gpio","ERR BUSY");
     cmd("diag hp0 1","ERR BUSY");
     cmd("gen start","ERR BUSY");
     cmd("capture 1 start 11111111111111111111111111111111","ERR BUSY");
@@ -654,6 +757,7 @@ static void check_spi(const char *fault) {
     cmd("hvps all configure dac 0","ERR HVPS_SPI_LOCKED");
     cmd("diag hvps expanders","ERR HVPS_SPI_LOCKED");
     cmd("diag hvps snapshot","ERR HVPS_SPI_LOCKED");
+    cmd("diag hvps gpio","ERR HVPS_SPI_LOCKED");
     assert(hv_writes==writes);
     printf("PASS: SPI both frames, READY, unconfirmed, %s fault and lockout\n",fault);
 }
@@ -1043,6 +1147,7 @@ static void check_diagnostic_mode(void) {
     cmd("diag hvps","ERR PL_UNAVAILABLE");
     cmd("diag hvps expanders","ERR PL_UNAVAILABLE");
     cmd("diag hvps snapshot","ERR PL_UNAVAILABLE");
+    cmd("diag hvps gpio","ERR PL_UNAVAILABLE");
     cmd("diag hp0 1","ERR PL_UNAVAILABLE");
     cmd("hvps all configure dac 0","ERR PL_UNAVAILABLE");
     for (int i=0; i<10; ++i) transfer_data();
@@ -1076,6 +1181,19 @@ int main(void){
     if (!strcmp(scenario(),"reboot")) { assert(control_ready()); check_reboot(); return 0; }
     if (!control_ready()) { check_diagnostic_mode(); return 0; }
 #if AR_HAVE_HVPS
+    if (!strcmp(scenario(),"gpio")) { check_gpio(); return 0; }
+    if (!strcmp(scenario(),"gpio_timeout") || !strcmp(scenario(),"gpio_restore")) {
+        gpio_fixture();
+        bad_restore=!strcmp(scenario(),"gpio_restore");
+        stuck_frame=bad_restore ? 0 : 17;
+        cmd("diag hvps gpio",bad_restore ? "ERR HVPS_SPI_RESTORE" : "ERR HVPS_EXP_TIMEOUT");
+        assert(started==(bad_restore ? 18U : 17U));
+        unsigned writes=hv_writes;
+        cmd("diag hvps gpio","ERR HVPS_SPI_LOCKED");
+        cmd("diag hvps snapshot","ERR HVPS_SPI_LOCKED");
+        assert(hv_writes==writes);
+        return 0;
+    }
     if (!strcmp(scenario(),"snapshot_timeout") || !strcmp(scenario(),"snapshot_restore")) {
         bad_restore=!strcmp(scenario(),"snapshot_restore");
         stuck_frame=bad_restore ? 0 : 26;
@@ -1083,6 +1201,7 @@ int main(void){
         assert(started==(bad_restore ? 27U : 26U));
         unsigned writes=hv_writes;
         cmd("diag hvps snapshot","ERR HVPS_SPI_LOCKED");
+        cmd("diag hvps gpio","ERR HVPS_SPI_LOCKED");
         cmd("diag hvps expanders","ERR HVPS_SPI_LOCKED");
         assert(hv_writes==writes);
         return 0;
@@ -1095,7 +1214,7 @@ int main(void){
         " fpga0_clk=0x00100500 throttle=0 fpga_rst=0x00000000 lvl_shftr=0xf");
     check_hvps();
 #if ARAGATZ_HVPS_LAB
-    cmd("info","OK board=1 protocol=2 firmware=control-3.9-lab channels=1");
+    cmd("info","OK board=1 protocol=2 firmware=control-3.10-lab channels=1");
     if (!strcmp(scenario(),"cathode")) check_cathode_start();
     else check_spi(scenario());
     return 0;
@@ -1110,6 +1229,7 @@ int main(void){
         unsigned writes=hv_writes;
         cmd("diag hvps expanders","ERR HVPS_SPI_LOCKED");
         cmd("diag hvps snapshot","ERR HVPS_SPI_LOCKED");
+        cmd("diag hvps gpio","ERR HVPS_SPI_LOCKED");
         assert(hv_writes==writes);
         return 0;
     }
@@ -1119,13 +1239,14 @@ int main(void){
         return 0;
     }
     check_udp();
-    cmd("info","OK board=1 protocol=2 firmware=control-3.9 channels=1");
+    cmd("info","OK board=1 protocol=2 firmware=control-3.10 channels=1");
     cmd("capture 2 start x","ERR NO_DEVICE");
     cmd("diag hp0 1","OK");cmd("gen start","ERR BUSY");
     assert(!strcmp(reboot_check(),"BUSY"));
     cmd("diag hvps axi","ERR BUSY");
     cmd("diag hvps expanders","ERR BUSY");
     cmd("diag hvps snapshot","ERR BUSY");
+    cmd("diag hvps gpio","ERR BUSY");
     for(int i=0;i<200;i++)transfer_data();
     cmd("diag status","OK state=pass");
     alias=1;cmd("diag hp0 1","OK");for(int i=0;i<200;i++) transfer_data();cmd("diag status","OK state=failed");
@@ -1138,6 +1259,7 @@ int main(void){
     cmd("capture 1 start 012345678901234567890123456789ab","OK");wait_write();
     cmd("diag hvps expanders","ERR BUSY");
     cmd("diag hvps snapshot","ERR BUSY");
+    cmd("diag hvps gpio","ERR BUSY");
     assert(!strcmp(reboot_check(),"BUSY"));
     cmd("capture 1 configure N_FRAGMENTS 3","ERR BUSY");event(0);event(1);transfer_data();
     wait_write();assert(channels[0].banks[0].state==READY);
