@@ -78,7 +78,9 @@ static unsigned hv_reads, hv_writes, fail_write;
 static uint32_t hk[8] = {0, 0, 0xfffffffeU, 0, 0x1234, 0, 0x56, 0x78};
 static unsigned started, remaining, skip_frame, stuck_frame, bad_setup, bad_restore;
 static uint32_t frames[39][4];
-static unsigned gpio_model, intr_after;
+static unsigned gpio_model, intr_after, power_model;
+static uint8_t power_data;
+static void power_frame(void);
 static uint8_t mcp[3][11];
 static unsigned cath_writes, cath_offset[8], cath_fail;
 static uint32_t cath_value[8];
@@ -122,6 +124,7 @@ static uint32_t spi_read(unsigned offset) {
     if (offset==12 && intr_after && started>=intr_after) return 0xfffffffeU;
     if (offset==20) {
         assert(!remaining && (hk[2]&1) && started);
+        if (power_model) return power_data;
         if (gpio_model) {
             unsigned opcode=hk[4]>>16, addr=(hk[4]>>8)&255;
             assert((opcode==0x41 || opcode==0x43 || opcode==0x45) && (hk[4]&255)==255);
@@ -149,7 +152,9 @@ static void spi_write(unsigned offset, uint32_t value) {
     if (bad_restore && offset==16 && value==0x1234) return;
 #endif
     if (offset==0 && (value&1)) {
-        assert(!hk[0] && started<sizeof frames / sizeof frames[0]);
+        assert(!hk[0]);
+        if (power_model) started=0;
+        assert(started<sizeof frames / sizeof frames[0]);
         frames[started][0]=hk[2]&1;
         frames[started][1]=hk[4];
         frames[started][2]=hk[6];
@@ -158,6 +163,7 @@ static void spi_write(unsigned offset, uint32_t value) {
         assert(hk[0]==1 && !value);
         ++started;
         if (at_boot) init_frame();
+        if (power_model) power_frame();
         if (started!=skip_frame) remaining = (hk[2]&1) ? 8 : 24;
     }
     if (bad_restore && offset==24 && value==0x56) return;
@@ -388,8 +394,8 @@ static void check_hvps(void) {
 #if !ARAGATZ_HVPS_LAB
     cmd("diag hvps spi","ERR HVPS_LAB_ONLY");
 #if AR_HAVE_HVPS
-    cmd("hvps all on","ERR HVPS_LAB_ONLY");
-    cmd("hvps all off","ERR HVPS_LAB_ONLY");
+    cmd("hvps all on extra","ERR SYNTAX");
+    cmd("hvps all off extra","ERR SYNTAX");
 #else
     cmd("hvps all configure cathode 0","ERR HVPS_UNAVAILABLE");
     cmd("hvps all config","ERR HVPS_UNAVAILABLE");
@@ -400,7 +406,7 @@ static void check_hvps(void) {
 #if ARAGATZ_HVPS_LAB
     assert(strstr(devices," hvps_diag=read,axi,spi,expanders,snapshot,gpio hvps_ops="));
 #else
-    assert(strstr(devices," hvps_diag=read,axi,expanders,snapshot,gpio hvps_ops=status,config,configure hvps_fields=dac,cathode hvps_ec_mask="));
+    assert(strstr(devices," hvps_diag=read,axi,expanders,snapshot,gpio,irq hvps_ops=status,config,configure,on,off hvps_fields=dac,cathode hvps_ec_mask="));
 #endif
     char mask[40];
     snprintf(mask,sizeof mask," hvps_ec_mask=0x%03x",(unsigned)ARAGATZ_HVPS_EC_MASK);
@@ -856,6 +862,12 @@ static void finish_hvps(void) {
     assert(!hvps_busy());
 }
 
+#if !ARAGATZ_HVPS_LAB
+#include "power.h"
+#else
+static void power_frame(void) { abort(); }
+#endif
+
 #if ARAGATZ_HVPS_LAB
 static void check_cathode(void) {
     unsigned reads=hv_reads, writes=hv_writes;
@@ -1227,7 +1239,7 @@ static void check_watchdog(void)
         assert(wd_writes==(skipped ? 0U : 5U) && !wd_key);
         transfer_data();
         tx[queued]=0;
-        assert(closed && strstr((char*)tx,"firmware=control-3.14-wdt "));
+        assert(closed && strstr((char*)tx,"firmware=control-3.15-wdt "));
         assert(strstr((char*)tx,expect));
         assert(strstr((char*)tx," wdt_timeout_s=60 reboot_status=0x00480000"));
         if (!strcmp(expect,"boot_wdt=confirmed"))
@@ -1600,6 +1612,7 @@ static void before_boot(void)
 {
     const char *test=scenario();
     at_boot=gpio_model=1;
+    if (!strncmp(test,"power_",6)) hk[3]=1;
     for (unsigned chip=0; chip<3; ++chip) {
         /* Warm boot with retained settings or a fresh power-up. */
         int fresh=!strcmp(test,"init_cold") || (!strcmp(test,"init_mixed") && chip==1);
@@ -1677,6 +1690,9 @@ static int check_init(void)
 #if !ARAGATZ_HVPS_LAB
         if (strstr(expected,"hvps_init=failed")) {
             cmd("hvps all configure dac 0","ERR HVPS_INIT_REQUIRED");
+            cmd("diag hvps irq","ERR HVPS_INIT_REQUIRED");
+            cmd("hvps all on","ERR HVPS_INIT_REQUIRED");
+            cmd("hvps all off","ERR HVPS_INIT_REQUIRED");
             cmd("hvps all configure cathode 3","ERR HVPS_INIT_REQUIRED");
             cmd("hvps all configure cathode 3 dac 0","ERR HVPS_INIT_REQUIRED");
             assert(!hvps_busy());
@@ -1745,6 +1761,7 @@ int main(void){
     if (!control_ready()) { check_diagnostic_mode(); return 0; }
 #if AR_HAVE_HVPS
 #if !ARAGATZ_HVPS_LAB
+    if (!strncmp(scenario(),"power_",6)) { check_power(); return 0; }
     if (!strcmp(scenario(),"cathode")) { check_cathode_start(); return 0; }
     if (!strcmp(scenario(),"manual")) { check_manual_job(); return 0; }
     if (!strncmp(scenario(),"dac_",4)) { check_dac_job(); return 0; }
@@ -1789,7 +1806,7 @@ int main(void){
         " fpga0_clk=0x00100500 throttle=0 fpga_rst=0x00000000 lvl_shftr=0xf");
     check_hvps();
 #if ARAGATZ_HVPS_LAB
-    cmd("info","OK board=1 protocol=2 firmware=control-3.14-lab channels=1");
+    cmd("info","OK board=1 protocol=2 firmware=control-3.15-lab channels=1");
     if (!strcmp(scenario(),"cathode")) check_cathode_start();
     else check_spi(scenario());
     return 0;

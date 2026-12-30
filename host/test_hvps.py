@@ -27,6 +27,26 @@ class HvpsTest(unittest.TestCase):
                 out, err = client.communicate(timeout=4)
                 return client.returncode, out, err
 
+    def test_irq(self):
+        code, out, err = self.exchange(["--irq"], b"diag hvps irq\n",
+            b"OK irq=pass irq_id=61 exp=3 ec=7 intf=0x02 intcap=0x00 restored=1\n")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["irq"], "pass")
+
+    def test_power_jobs(self):
+        for op, ec in (("on", "9,7"), ("off", "all")):
+            code, out, err = self.exchange([op, "--ec", ec], f"hvps {ec} {op}\n".encode(),
+                                           b"OK accepted=1 id=13\n", ("hvps",))
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(out), {"accepted": "1", "id": "13"})
+        for error in ("HVPS_NOT_CONNECTED", "HVPS_IRQ_REQUIRED", "HVPS_ALREADY_ON",
+                      "HVPS_OFF_REQUIRED", "HVPS_NEED_ALL_DAC", "HVPS_WDT_REQUIRED"):
+            code, out, err = self.exchange(["on", "--ec", "7"], b"hvps 7 on\n",
+                                           f"ERR {error}\n".encode(), ("hvps",))
+            self.assertNotEqual(code, 0)
+            self.assertIn(error, err)
+            self.assertFalse(out)
+
     def test_ps_startup_snapshot(self):
         for state in ("ok pl=ready reason=none", "mismatch pl=skipped reason=HP_WIDTH"):
             reply = f"OK ps={state} stage=pre_main ps_writes=0 fclk0_hz=200000000\n"

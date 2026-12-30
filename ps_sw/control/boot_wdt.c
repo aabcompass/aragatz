@@ -83,6 +83,8 @@ void boot_wdt_confirm(void)
     }
 }
 
+int boot_wdt_confirmed(void) { return state == WD_CONFIRMED; }
+
 void boot_wdt_info(char *out)
 {
     size_t n = strlen(out);

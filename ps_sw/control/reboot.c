@@ -1,6 +1,6 @@
 /* Explicit, acknowledged Control reboot. No boot image, SD or REBOOT_STATUS
  * modifications. The PS reset sequence follows ps_diag and Zynq UG585. */
-#include "control.h"
+#include "hvps_power.h"
 
 #define SCL          0xf8000000U
 #define SLCR_LOCK    0xf8000004U
@@ -17,6 +17,9 @@ const char *reboot_check(void)
     if (diag_busy() || (gen_rd(GEN_STATUS) & 1U)) return "BUSY";
 #if AR_HAVE_HVPS
     if (hvps_busy()) return "BUSY";
+#if !ARAGATZ_HVPS_LAB
+    if (hvps_power_held()) return "HVPS_ACTIVE";
+#endif
 #endif
     for (unsigned i=0; i<channel_count; ++i) {
         struct channel *c = &channels[i];

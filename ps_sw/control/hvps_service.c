@@ -1,5 +1,5 @@
 /* DAC and manual cathode jobs each need an independent nine-code image. */
-#include "control.h"
+#include "hvps_power.h"
 #if AR_HAVE_HVPS
 #include <stdio.h>
 #include <string.h>
@@ -39,8 +39,12 @@ static unsigned hvps_select_ec(const char *selector, unsigned *ec, unsigned *sel
     return count;
 }
 
-enum { DAC = 1U, CATHODE = 2U, ALL_ECS = (1U<<HVPS_ECS)-1U };
-enum phase { IDLE, SEND_DAC, WRITE_CATHODE, CHECK_CATHODE };
+enum { DAC = 1U, CATHODE = 2U, ON = 4U, OFF = 8U, ALL_ECS = (1U<<HVPS_ECS)-1U };
+enum phase { IDLE, SEND_DAC, WRITE_CATHODE, CHECK_CATHODE
+#if !ARAGATZ_HVPS_LAB
+    , POWER
+#endif
+};
 
 struct image {
     uint16_t dac[HVPS_ECS];
@@ -139,6 +143,48 @@ static const char *prepare(struct image *next, unsigned *fields, const unsigned 
     return NULL;
 }
 
+static void accept_job(unsigned fields, unsigned mask, enum phase phase, char *out)
+{
+    job.phase = phase;
+    if (!++job.result.id) ++job.result.id;
+    job.mask = mask;
+    job.fields = fields;
+    job.frames = 0;
+    valid &= ~(fields & (DAC|CATHODE));
+    record("pending", NULL);
+    snprintf(out, RESPONSE_SIZE, "OK accepted=1 id=%u", job.result.id);
+}
+
+#if !ARAGATZ_HVPS_LAB
+static const char *power_command(int on, unsigned mask, char *out)
+{
+    if (!mask || (mask & ~ARAGATZ_HVPS_EC_MASK)) return "HVPS_NOT_CONNECTED";
+    if (!hvps_initialized()) return "HVPS_INIT_REQUIRED";
+    if (!on) {
+        /* Even a pending DAC/cathode job cannot defer an OFF. Never
+         * resume the cancelled job, its unfinished fields stay unknown. */
+        hvps_start_off(mask);
+        accept_job(OFF,mask,POWER,out);
+        return NULL;
+    }
+    if (hvps_busy()) return "BUSY";
+    if (!(valid & DAC)) return "HVPS_NEED_ALL_DAC";
+    const char *e=hvps_on_ready(mask);
+    if (!e) e=hvps_job_ready();
+    if (!e) e=hvps_cathode_ready(NULL);
+    if (e) return e;
+    job.next.cathode=0x3ffffU;
+    if (hvps_power_held()) {
+        /* Do not pulse TRANSMIT again with other ECs running. */
+        e=hvps_cathode_ready(&job.next.cathode);
+        if (e) return e;
+        hvps_start_on(mask);
+        accept_job(ON,mask,POWER,out);
+    } else accept_job(ON|CATHODE,mask,WRITE_CATHODE,out);
+    return NULL;
+}
+#endif
+
 const char *hvps_command(unsigned n, char **args, char *out)
 {
     if (n < 2) return "SYNTAX";
@@ -149,7 +195,11 @@ const char *hvps_command(unsigned n, char **args, char *out)
     if (config || !strcmp(args[1], "status")) {
         if (n != 2) return "SYNTAX";
 #if !ARAGATZ_HVPS_LAB
-        if (!config) return hvps_gpio_status(ec, count, out);
+        if (!config) {
+            const char *e=hvps_gpio_status(ec,count,out);
+            if (!e) hvps_power_status(ec,count,out);
+            return e;
+        }
 #endif
         snapshot(config, ec, count, out);
         return NULL;
@@ -158,7 +208,11 @@ const char *hvps_command(unsigned n, char **args, char *out)
     if (!strcmp(args[1], "on")) return "HVPS_ON_BLOCKED";
     if (!strcmp(args[1], "off")) return "HVPS_OFF_UNCONFIRMED";
 #else
-    if (!strcmp(args[1], "on") || !strcmp(args[1], "off")) return "HVPS_LAB_ONLY";
+    if (!strcmp(args[1], "on") || !strcmp(args[1], "off")) {
+        if (n!=2) return "SYNTAX";
+        if (!strcmp(args[0],"all")) mask=ARAGATZ_HVPS_EC_MASK;
+        return power_command(!strcmp(args[1],"on"),mask,out);
+    }
 #endif
     if ((n != 4 && n != 6) || strcmp(args[1], "configure")) return "SYNTAX";
 
@@ -167,6 +221,9 @@ const char *hvps_command(unsigned n, char **args, char *out)
     const char *error = prepare(&next, &fields, ec, count, n-2, args+2);
     if (error) return error;
     if (hvps_busy()) return "BUSY";
+#if !ARAGATZ_HVPS_LAB
+    if (hvps_power_held()) return "HVPS_ACTIVE";
+#endif
     if (mask != ALL_ECS) {
         if (fields & ~valid & DAC) return "HVPS_NEED_ALL_DAC";
         if (fields & ~valid & CATHODE) return "HVPS_NEED_ALL_CATHODE";
@@ -181,15 +238,8 @@ const char *hvps_command(unsigned n, char **args, char *out)
         }
     }
 
-    job.phase = fields & DAC ? SEND_DAC : WRITE_CATHODE;
     job.next = next;
-    if (!++job.result.id) ++job.result.id;
-    job.mask = mask;
-    job.fields = fields;
-    job.frames = 0;
-    valid &= ~fields;
-    record("pending", NULL);
-    snprintf(out, RESPONSE_SIZE, "OK accepted=1 id=%u", job.result.id);
+    accept_job(fields,mask,fields & DAC ? SEND_DAC : WRITE_CATHODE,out);
     return NULL;
 }
 
@@ -198,6 +248,9 @@ void hvps_service(void)
     /* A combined job validates both fields first, then finishes the DAC
      * frames before touching TRANSMIT. No retry or simulated rollback. */
     const char *error = NULL;
+#if !ARAGATZ_HVPS_LAB
+    hvps_power_service();
+#endif
     switch (job.phase) {
     case IDLE:
         return;
@@ -213,7 +266,8 @@ void hvps_service(void)
         }
         break;
     case WRITE_CATHODE:
-        error = hvps_cathode_write(job.next.cathode, job.mask == ALL_ECS ? NULL : &saved.cathode);
+        error = hvps_cathode_write(job.next.cathode,
+                                   (job.fields & ON) || job.mask == ALL_ECS ? NULL : &saved.cathode);
         if (error) break;
         job.written_at = now_ticks();
         job.phase = CHECK_CATHODE;
@@ -227,7 +281,23 @@ void hvps_service(void)
         if (error) break;
         saved.cathode = job.next.cathode;
         valid |= CATHODE;
+#if !ARAGATZ_HVPS_LAB
+        if (job.fields & ON) {
+            error=hvps_on_ready(job.mask);
+            if (error) break;
+            hvps_start_on(job.mask);
+            job.phase=POWER;
+            return;
+        }
+#endif
         break;
+#if !ARAGATZ_HVPS_LAB
+    case POWER:
+        if (!hvps_power_done(&error)) return;
+        record(error ? "failed" : job.fields==OFF ? "off" : "on", error);
+        job.phase=IDLE;
+        return;
+#endif
     }
     record(error ? "failed" : (job.fields & CATHODE) ? "written" : "sent", error);
     job.phase = IDLE;

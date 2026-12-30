@@ -33,7 +33,7 @@ if [[ $mode == control || $mode == control_wdt || $mode == hvps_lab ]]; then
     # Keep the generated echo main intact. Check PS before it starts lwIP
     # and keep the static GEM0 address even when the BSP includes DHCP.
     flags+=(-Wl,--wrap=outbyte -Wl,--wrap=main -Wl,--wrap=xemac_add -Wl,--wrap=dhcp_start)
-    # Optional wiring override for diag hvps gpio. No effect on DAC or cathodes.
+    # Physical wiring for power control and GPIO status. No effect on DAC or cathodes.
     if [[ -v HVPS_EC_MASK ]]; then
         if [[ ! $HVPS_EC_MASK =~ ^0[xX][[:xdigit:]]{1,3}$ ]] || (( HVPS_EC_MASK > 0x1ff )); then
             echo "HVPS_EC_MASK must be hexadecimal in 0x000..0x1ff (bit 0 = EC1)." >&2

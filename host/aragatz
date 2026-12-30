@@ -299,29 +299,39 @@ control-2.1 or later.""")
 
 
 def hvps_commands(groups):
-    group = command(groups, "hvps", "Inspect EC pins and configure DAC and cathode codes.",
-                    "Control 3.14 and 3.14-wdt report saved pin levels via status and job "
+    group = command(groups, "hvps", "Inspect EC pins, configure codes and control high voltage.",
+                    "Control 3.15 and 3.15-wdt report saved pin levels via status and job "
                     "results via config. Independently disable HV before writing codes. "
                     "Disconnect the HV module for lab firmware.")
     ops = subcommands(group)
     for name, summary in (
         ("status", "Read saved EC pin levels and age, or lab job results."),
         ("config", "Read job ID, result and saved codes from PS memory."),
+        ("on", "Enable the selected connected ECs and monitor their pins."),
+        ("off", "Disable the selected ECs and cancel unfinished jobs."),
         ("configure", "Write DAC or manual cathode codes with HV independently disabled."),
     ):
         details = None
-        if name == "status":
-            details = ("Control 3.14 and 3.14-wdt read PS memory without SPI. Check valid and "
-                       "age_ms. Only a successful 'diag hvps --gpio' refreshes the data. "
+        if name == "on":
+            details = ("High voltage. Requires successful initialization, IRQ test and a known "
+                       "nine-channel DAC image. Sets all nine cathodes to 3, leaves ADCV off. "
+                       "Code 1 monitors HVON only. Check config and status after acceptance or timeout. "
+                       "Do not repeat automatically. 'all' selects only wired ECs.")
+        elif name == "off":
+            details = ("Cancel a pending start and disable the selected ECs. 'all' selects wired ECs. "
+                       "Check config and status. Digital pin readback cannot verify absence of voltage.")
+        elif name == "status":
+            details = ("Control 3.15 and 3.15-wdt read PS memory without SPI. Check valid and "
+                       "age_ms. The power service or 'diag hvps --gpio' refreshes the data. "
                        "See 'diag hvps --help' before reading GPIO. The codes describe pin "
                        "levels only. Lab firmware reports job results instead.")
         elif name == "config":
-            details = ("Match id to configure. Poll config while pending. 'sent' reports three "
+            details = ("Match id to configure, on or off. Poll config while pending. 'sent' reports three "
                        "completed DAC frames. 'written' reports verified cathode AXI registers. "
                        "Frames count DAC transfers only. No output voltage is measured.")
         else:
-            details = ("Independently disable HV and stop capture and generation. Control 3.14 "
-                       "and 3.14-wdt require hvps_init=ok. Initialize all nine codes for each "
+            details = ("Independently disable HV and stop capture and generation. Control 3.15 "
+                       "and 3.15-wdt require hvps_init=ok. Initialize all nine codes for each "
                        "field before partial updates. Mixed jobs send DAC frames first. "
                        "Check the returned id with 'hvps config --ec all'.")
         parser = command(ops, name, summary, details)
@@ -393,7 +403,7 @@ Use ./host/aragatz-read -h for data transfer and file rotation.""",
     p.add_argument("--json", action="store_true", help="Print the result as JSON.")
     groups = subcommands(p, "group")
     command(groups, "info", "Show board identity, firmware and boot diagnostics.", """\
-On Control 3.14 check hvps_init independently of boot_wdt and PL readiness.
+On Control 3.15 check hvps_init independently of boot_wdt and PL readiness.
 Startup writes the MCP23S08 expanders once on a compatible board, including
 after a watchdog reset. This query only reports the saved result.
 Without the HV module a readback failure is expected.""")
@@ -401,7 +411,7 @@ Without the HV module a readback failure is expected.""")
 Stage the intended BIT and ELF on TFTP first. Ensure HV is off independently.
 Stop Capture and the generator, drain all banks and stop the reader.
 The client confirms once. Verify the next boot in the TFTP log.
-Control 3.14 initializes all three HVPS expanders on each compatible boot.
+Control 3.15 initializes all three HVPS expanders on each compatible boot.
 On a JTAG-only bench the board can require a new cold load.""")
     command(groups, "devices", "List devices, IP versions and supported operations.")
     command(groups, "status", "Show device status, bank states and errors.")
@@ -423,10 +433,11 @@ The FCLK0 value assumes a 100/3 MHz reference. PL readiness covers the
 Capture and generator layout checks, not bitstream identity or DDR tests.""")
     hvps = command(tests, "hvps", "Inspect HVPS registers or read the expanders.", """\
 The default request reads AXI registers and reports the saved HVPS boot
-result on Control 3.14. READY refers to the selected SPI
+result on Control 3.15. READY refers to the selected SPI
 engine, intr_level is active low. HVON and HVOK require external feedback.
-Only --gpio reads GPIO, which can clear an interrupt. The firmware checks
-all three expanders first. No command reads INTCAP or initializes HAEN.
+GPIO and INTCAP can acknowledge interrupts. --gpio checks all three expanders
+before GPIO. --irq temporarily changes EXP3 interrupt settings and reads
+INTCAP. It requires EC7 connected, independently inhibited HV and idle ECs.
 Verify HV is off independently, stop capture and the generator, drain banks.
 Use --axi and --spi only on the bench with the HV module disconnected.""")
     hvps.allow_abbrev = False
@@ -439,6 +450,8 @@ Use --axi and --spi only on the bench with the HV module disconnected.""")
                       help="Read raw MCP23S08 IODIR and IOCON bytes at three SPI addresses.")
     test.add_argument("--snapshot", action="store_true",
                       help="Control 3.9. Read nine MCP23S08 registers per address (27 SPI reads).")
+    test.add_argument("--irq", action="store_true",
+                      help="Control 3.15. Exercise EXP3 HVOK EC7 to IRQ 61 with HV independently disabled.")
     test.add_argument("--gpio", action="store_true",
                       help="Read GPIO on Control 3.10+. Refreshes saved pin levels on regular and WDT builds since 3.11.")
     hp0 = command(tests, "hp0", "Test DDR bank boundaries and address aliasing through HP0.", """\
@@ -496,6 +509,7 @@ def execute(args):
         return bank_toc(live, archive, args.channel, args.limit or 10)
     if group=="diag" and op=="ps": return call(group,op)
     if group=="diag" and op=="hvps":
+        if args.irq: return call(group,op,"irq")
         if args.gpio: return call(group,op,"gpio")
         if args.snapshot: return call(group,op,"snapshot")
         if args.expanders: return call(group,op,"expanders")

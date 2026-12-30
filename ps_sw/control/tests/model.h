@@ -49,6 +49,15 @@ err_t udp_sendto(struct udp_pcb *,struct pbuf *,const ip_addr_t *,u16_t);
 #define AR_HAVE_HVPS 1
 #define XPAR_AXI_CATHODE_CTRL_BD_0_BASEADDR 0x43c00000U
 #define XPAR_HV_HK_BD_0_BASEADDR 0x43c20000U
+#define XPAR_FABRIC_HV_HK_BD_0_INTR_OUT_INTR 61U
+#define XPAR_SCUGIC_0_CPU_BASEADDR 0xf8f00100U
+#define XPAR_SCUGIC_0_DIST_BASEADDR 0xf8f01000U
+#define XSCUGIC_PENDING_SET_OFFSET 0x200U
+void XScuGic_RegisterHandler(uint32_t,int,void(*)(void *),void *);
+void XScuGic_SetPriTrigTypeByDistAddr(uint32_t,uint32_t,uint8_t,uint8_t);
+void XScuGic_EnableIntr(uint32_t,uint32_t);
+void XScuGic_DisableIntr(uint32_t,uint32_t);
+void XScuGic_WriteReg(uint32_t,uint32_t,uint32_t);
 #define AR_CAPTURE_BASES XPAR_CAMERA_CAPTURE_BD_0_BASEADDR
 #define AR_CAPTURE_HP_LOW 0U
 #define AR_CAPTURE_HP_HIGH 0x1fffffffU

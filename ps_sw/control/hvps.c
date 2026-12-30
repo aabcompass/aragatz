@@ -1,5 +1,5 @@
 /* Fixed expander setup at boot. Only an explicit job sends DAC codes. */
-#include "control.h"
+#include "hvps_power.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -20,7 +20,7 @@ static const unsigned spi_regs[] = {
     HK_EXP_NOT_DAC, HK_DATA1, HK_DATA2, HK_DATA3
 };
 enum { SPI_WORDS = sizeof spi_regs / sizeof spi_regs[0] };
-enum spi_target { SPI_EXP, SPI_DAC };
+enum spi_target { SPI_EXP, SPI_DAC, SPI_POWER };
 struct spi_session {
     unsigned words;
     uint32_t start, saved[SPI_WORDS];
@@ -79,7 +79,11 @@ static const char *hvps_spi_ready(void)
 
 static const char *spi_begin(struct spi_session *s, enum spi_target target)
 {
-    const char *error = target == SPI_DAC ? hvps_job_ready() : hvps_spi_ready();
+    /* OFF and protection must still work during capture and faults. */
+    const char *error;
+    if (target == SPI_POWER)
+        error = spi_locked ? "HVPS_SPI_LOCKED" : !spi_idle() ? "HVPS_SPI_BUSY" : NULL;
+    else error = target == SPI_DAC ? hvps_job_ready() : hvps_spi_ready();
     if (error) return error;
     /* The lab SPI test switches from EXP to DAC within a single session. */
     s->words = (target == SPI_DAC || ARAGATZ_HVPS_LAB) ? SPI_WORDS : 2;
@@ -126,12 +130,6 @@ const char *diag_hvps_spi(char *out)
     return NULL;
 }
 #endif
-
-enum {
-    EXP_CHIPS = 3, MCP_IODIR = 0x00, MCP_IPOL = 0x01, MCP_GPINTEN = 0x02,
-    MCP_DEFVAL = 0x03, MCP_INTCON = 0x04, MCP_IOCON = 0x05, MCP_GPPU = 0x06,
-    MCP_INTF = 0x07, MCP_GPIO = 0x09, MCP_OLAT = 0x0a
-};
 
 static const char *exp_read(const struct spi_session *s, unsigned chip,
                             unsigned addr, uint8_t *value)
@@ -218,6 +216,9 @@ void append_hvps_init(char *out)
                  boot_exp.chip, exp_regs[boot_exp.reg].name, (unsigned)boot_exp.actual,
                  (unsigned)exp_regs[boot_exp.reg].expected);
     }
+#if !ARAGATZ_HVPS_LAB
+    hvps_irq_info(out);
+#endif
 }
 
 const char *diag_hvps_expanders(int snapshot, char *out)
@@ -340,14 +341,38 @@ static const char *format_ec_status(char *out, const struct gpio_sample *samples
     return NULL;
 }
 
-/* A GPIO read acknowledges expander interrupts. Only the explicit, guarded
- * diagnostic acquires a sample. TCP callbacks run serially in the PS loop. */
+/* Only the guarded diagnostic and the power owner can publish samples. */
 static struct {
     struct gpio_sample samples[EXP_CHIPS];
     unsigned sequence;
     XTime acquired;
     const char *error;
 } gpio_cache;
+
+int hvps_initialized(void) { return boot_exp.attempted && !boot_exp.error; }
+int hvps_intr_low(void) { return !(Xil_In32(HK_BASE + HK_INTR_LEVEL) & 1U); }
+
+const char *hvps_exp_access(unsigned chip, unsigned addr, uint8_t *value, int write)
+{
+    struct spi_session s;
+    const char *error = spi_begin(&s, SPI_POWER);
+    if (error) return error;
+    if (write) {
+        uint32_t data[3] = {((0x40U+2U*chip)<<16) | (addr<<8) | *value, 0, 0};
+        error = spi_frame(&s, 1, data, NULL);
+    } else error = exp_read(&s, chip, addr, value);
+    return spi_end(&s, error);
+}
+
+void hvps_save_levels(const uint8_t *dir, const uint8_t *gpio, const char *error)
+{
+    gpio_cache.error = error;
+    if (error) return;
+    for (unsigned i=0; i<EXP_CHIPS; ++i)
+        gpio_cache.samples[i] = (struct gpio_sample){dir[i], 0, gpio[i]};
+    gpio_cache.acquired = now_ticks();
+    if (!++gpio_cache.sequence) ++gpio_cache.sequence;
+}
 
 const char *hvps_gpio_status(const unsigned *ec, unsigned count, char *out)
 {

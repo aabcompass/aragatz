@@ -37,7 +37,7 @@ class ModelTest(unittest.TestCase):
             (include / "netif").mkdir()
             # All simulated BSP declarations live in a single guarded header.
             for name in ("board_layout.h", "platform_config.h", "xparameters.h", "xil_io.h",
-                         "xtime_l.h", "xil_cache.h", "xil_printf.h", "lwip/tcp.h",
+                         "xscugic.h", "xtime_l.h", "xil_cache.h", "xil_printf.h", "lwip/tcp.h",
                          "lwip/opt.h", "lwip/dhcp.h", "netif/xadapter.h", "lwip/udp.h", "lwip/pbuf.h"):
                 (include / name).write_text('#include "model.h"\n')
             exe = include / "model"
@@ -50,7 +50,7 @@ class ModelTest(unittest.TestCase):
                 "-I", str(include), "-I", str(APP), "-I", str(APP/"tests"),
                 "-I", str(APP.parent/"baremetal/include"), str(APP/"tests/model.c"),
                 *(str(APP/name) for name in ("banks.c", "commands.c", "diag.c", "hvps.c",
-                                             "hvps_service.c", "ps_startup.c", "network.c", "debug.c",
+                                             "hvps_service.c", "hvps_power.c", "ps_startup.c", "network.c", "debug.c",
                                              "uenv.c", "sd_reader.c", "identity.c", "reboot.c", "boot_wdt.c",
                                              "tests/identity.c")),
                 "-Wl,--wrap=main,--wrap=xemac_add,--wrap=dhcp_start,--defsym,__aragatz_capture_base=0x10000000,"
@@ -77,6 +77,11 @@ class ModelTest(unittest.TestCase):
                 cases = ["gpio"]
             if channels == 1 and not lab:
                 cases.extend(["ec_status", "cathode", "manual", "dac_skip", "dac_intr", "dac_timeout", "dac_restore"])
+                cases.extend(["power_group", "power_cancel", "power_code1", "power_irq", "power_trip",
+                              "power_limit", "power_noirq", "power_failed", "power_capture", "power_nolatch",
+                              "power_verify", "power_drift", "power_timeout", "power_extend", "power_partial",
+                              "power_missing_irq", "power_manual", "power_test_ok",
+                              "power_test_missed", "power_test_restore"])
             for case in cases:
                 with self.subTest(case=case):
                     subprocess.run([str(exe)], env=dict(os.environ, AR_MODEL_CASE=case),

@@ -1,4 +1,4 @@
-#include "control.h"
+#include "hvps_power.h"
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -233,9 +233,11 @@ static const char *dispatch(unsigned n,char **a,char *out)
         }
         if (devices) APPEND(" capture_ops=config,configure,start,stop,trigger,status,stats,clear-errors,clear-stats gen_ops=config,configure,start,stop,pause,resume,status,stats,clear-stats");
 #if AR_HAVE_HVPS
-        if (devices) APPEND(" hvps_diag=read,axi,%sexpanders,snapshot,gpio"
-                            " hvps_ops=status,config,configure hvps_fields=dac,cathode hvps_ec_mask=0x%03x",
-                            ARAGATZ_HVPS_LAB ? "spi," : "", (unsigned)ARAGATZ_HVPS_EC_MASK);
+        if (devices) APPEND(" hvps_diag=read,axi,%sexpanders,snapshot,gpio%s"
+                            " hvps_ops=status,config,configure%s hvps_fields=dac,cathode hvps_ec_mask=0x%03x",
+                            ARAGATZ_HVPS_LAB ? "spi," : "", ARAGATZ_HVPS_LAB ? "" : ",irq",
+                            ARAGATZ_HVPS_LAB ? "" : ",on,off",
+                            (unsigned)ARAGATZ_HVPS_EC_MASK);
 #endif
         return NULL;
     }
@@ -247,6 +249,9 @@ static const char *dispatch(unsigned n,char **a,char *out)
 #endif
     }
 #if AR_HAVE_HVPS
+#if !ARAGATZ_HVPS_LAB
+    if (hvps_power_held() && n>=3 && IS(a[0],"diag")) return "HVPS_ACTIVE";
+#endif
     if (hvps_busy() && ((n>=3 && IS(a[0],"capture") && IS(a[2],"start")) ||
                         (n>=2 && IS(a[0],"gen") && IS(a[1],"start")) ||
                         (n>=3 && IS(a[0],"diag")))) return "BUSY";
@@ -300,6 +305,9 @@ static const char *dispatch(unsigned n,char **a,char *out)
         if (n==3 && IS(a[2],"axi")) return diag_hvps(1,out);
         if (n==3 && IS(a[2],"expanders")) return diag_hvps_expanders(0,out);
         if (n==3 && IS(a[2],"snapshot")) return diag_hvps_expanders(1,out);
+#if AR_HAVE_HVPS && !ARAGATZ_HVPS_LAB
+        if (n==3 && IS(a[2],"irq")) return diag_hvps_irq(out);
+#endif
         if (n==3 && IS(a[2],"gpio")) return diag_hvps_gpio(out);
         if (n==3 && IS(a[2],"spi")) {
 #if ARAGATZ_HVPS_LAB

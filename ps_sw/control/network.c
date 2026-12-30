@@ -1,4 +1,4 @@
-#include "control.h"
+#include "hvps_power.h"
 #include "platform_config.h"
 #include "xil_printf.h"
 #include "lwip/tcp.h"
@@ -260,7 +260,12 @@ int start_application(void)
 #if AR_HAVE_HVPS
     /* Match hv_cath's startup path after GEM setup. A missing HV board must
      * leave Control reachable, including info, WDT confirmation and reboot. */
-    if (ready) hvps_boot_init();
+    if (ready) {
+        hvps_boot_init();
+#if !ARAGATZ_HVPS_LAB
+        hvps_irq_init();
+#endif
+    }
 #endif
     struct tcp_pcb *listener=listen_on(5002,&ctl);
     if(!listener) return -1;
