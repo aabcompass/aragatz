@@ -62,6 +62,9 @@ static void ps_startup(void)
 extern int __real_main(void);
 int __wrap_main(void)
 {
+#if ARAGATZ_BOOT_WDT
+    boot_wdt_start();
+#endif
     ps_startup();
     return __real_main();
 }

@@ -1,13 +1,13 @@
-# Run from a terminal: xsdb scripts/load_capture.tcl ?--cold? ?--control|--hvps-lab|--hw-tests?
+# Run from a terminal: xsdb scripts/load_capture.tcl ?--cold? ?--control|--control-wdt|--hvps-lab|--hw-tests?
 # Default: replace the CPU0 application on an initialized Aragatz board.
 # --cold: reset the system and configure PL and PS from the exported platform.
-set usage "Usage: xsdb scripts/load_capture.tcl ?--cold? ?--control|--hvps-lab|--hw-tests?"
+set usage "Usage: xsdb scripts/load_capture.tcl ?--cold? ?--control|--control-wdt|--hvps-lab|--hw-tests?"
 if {$argv eq "--help" || $argv eq "-h"} {
     puts $usage
     exit 0
 }
 foreach opt $argv {
-    if {$opt ni {--cold --control --hvps-lab --hw-tests}} {
+    if {$opt ni {--cold --control --control-wdt --hvps-lab --hw-tests}} {
         puts stderr $usage
         exit 2
     }
@@ -23,6 +23,10 @@ set banner "Listening on TCP 5001"
 if {"--hvps-lab" in $argv} {
     puts "HVPS SPI and manual cathode lab build. Use only with the HV module disconnected."
     set elf [file join $root build hvps_lab aragatz_control.elf]
+    set banner "Control TCP 5002, data TCP 5003"
+} elseif {"--control-wdt" in $argv} {
+    puts "Boot watchdog: send aragatz info within 60 seconds of each ELF start."
+    set elf [file join $root build control_wdt aragatz_control.elf]
     set banner "Control TCP 5002, data TCP 5003"
 } elseif {"--control" in $argv} {
     set elf [file join $root build control aragatz_control.elf]

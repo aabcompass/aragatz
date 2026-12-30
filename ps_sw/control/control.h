@@ -8,11 +8,22 @@
 #ifndef ARAGATZ_HVPS_LAB
 #define ARAGATZ_HVPS_LAB 0
 #endif
+#ifndef ARAGATZ_BOOT_WDT
+#define ARAGATZ_BOOT_WDT 0
+#endif
+#if ARAGATZ_BOOT_WDT && ARAGATZ_HVPS_LAB
+#error "The boot watchdog is for the regular Control image only"
+#endif
 #if ARAGATZ_HVPS_LAB
 #if !AR_HAVE_HVPS
 #error "HVPS lab diagnostics require an XSA and BSP with both HVPS windows"
 #endif
 #define CONTROL_VERSION "3.10-lab"
+#elif ARAGATZ_BOOT_WDT
+#define CONTROL_VERSION "3.10-wdt"
+void boot_wdt_start(void);
+void boot_wdt_confirm(void);
+void boot_wdt_info(char *out);
 #else
 #define CONTROL_VERSION "3.10"
 #endif

@@ -7,7 +7,8 @@ mode=control
 for opt in "$@"; do
     case "$opt" in
         --check) check_only=1 ;;
-        *) echo "Usage: $0 [--check]" >&2; exit 2 ;;
+        --control-wdt) mode=control_wdt ;;
+        *) echo "Usage: $0 [--check] [--control-wdt]" >&2; exit 2 ;;
     esac
 done
 

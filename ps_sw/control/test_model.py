@@ -27,7 +27,10 @@ class ModelTest(unittest.TestCase):
     def test_gpio_all_channels(self):
         self.run_controller(1, mask=0x1ff)
 
-    def run_controller(self, channels, lab=False, dhcp=False, mask=None):
+    def test_boot_watchdog(self):
+        self.run_controller(1, wdt=True, dhcp=True)
+
+    def run_controller(self, channels, lab=False, dhcp=False, mask=None, wdt=False):
         with tempfile.TemporaryDirectory() as tmp:
             include = Path(tmp)
             (include / "lwip").mkdir()
@@ -40,7 +43,7 @@ class ModelTest(unittest.TestCase):
             exe = include / "model"
             subprocess.run([
                 "cc", "-Wall", "-Wextra", "-Werror", "-O2", "-no-pie", "-DARAGATZ_HOST_TEST",
-                f"-DLWIP_DHCP={int(dhcp)}",
+                f"-DLWIP_DHCP={int(dhcp)}", f"-DARAGATZ_BOOT_WDT={int(wdt)}",
                 *([f"-DARAGATZ_HVPS_EC_MASK={mask:#x}"] if mask is not None else []),
                 *(["-DARAGATZ_TEST_THREE"] if channels == 3 else []),
                 *(["-DARAGATZ_HVPS_LAB=1"] if lab else []),
@@ -48,7 +51,7 @@ class ModelTest(unittest.TestCase):
                 "-I", str(APP.parent/"baremetal/include"), str(APP/"tests/model.c"),
                 *(str(APP/name) for name in ("banks.c", "commands.c", "diag.c", "hvps.c",
                                              "hvps_service.c", "ps_startup.c", "network.c", "debug.c",
-                                             "uenv.c", "sd_reader.c", "identity.c", "reboot.c",
+                                             "uenv.c", "sd_reader.c", "identity.c", "reboot.c", "boot_wdt.c",
                                              "tests/identity.c")),
                 "-Wl,--wrap=main,--wrap=xemac_add,--wrap=dhcp_start,--defsym,__aragatz_capture_base=0x10000000,"
                 f"--defsym,__aragatz_capture_limit={((1 + channels) << 28):#x}",
@@ -65,6 +68,9 @@ class ModelTest(unittest.TestCase):
                               "net_power", "net_chain", "net_size", "reboot"])
             if channels == 1:
                 cases.extend(["snapshot_timeout", "snapshot_restore", "gpio", "gpio_timeout", "gpio_restore"])
+            if wdt:
+                cases.extend(["wdt_early", "wdt_timeout", "wdt_confirm", "wdt_route", "wdt_busy",
+                              "wdt_arm_error", "wdt_stop_error", "wdt_other", "wdt_repeat", "wdt_gpio"])
             if mask is not None:
                 cases = ["gpio"]
             for case in cases:
