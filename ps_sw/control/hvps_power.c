@@ -8,7 +8,6 @@
 
 #define BIT(k) (1U << (k))
 #define PAIR(k) (3U << (2U*(k)))
-#define WIRED ((unsigned)ARAGATZ_HVPS_EC_MASK)
 #define PORT(mask,c) (((mask) >> (6U*(c))) & 0x3fU)
 enum { RETRY_MS=5, AUDIT_MS=50, MAX_LOW=100, MAX_EVENTS=1000, MAX_PULSES=10 };
 
@@ -72,6 +71,7 @@ enum phase { IDLE, BEGIN, DISCHARGE, PULSE, RELEASE, SETTLE, CHECK, STOP, VERIFY
 static struct {
     enum phase phase;
     unsigned selected, todo, unit, pulses, active, tripped, uncertain;
+    uint32_t cathode;
     unsigned watched, pending, high, inputs;
     unsigned events[2*HVPS_ECS], lows[2*HVPS_ECS];
     XTime due[2*HVPS_ECS], deadline, audit, low_since;
@@ -89,6 +89,28 @@ static unsigned lines(unsigned units)
 int hvps_power_held(void)
 {
     return p.active || p.phase!=IDLE || p.uncertain;
+}
+
+void hvps_wiring_changed(void)
+{
+    /* Only while fully off. Evidence from a different set of inputs
+     * must not be presented as a test of the new wiring. */
+    if (chain>0) chain=0; /* A failed test still requires a successful one. */
+    memset(&p,0,sizeof p);
+}
+
+const char *hvps_config_interlock(void)
+{
+    if (p.uncertain || p.tripped || p.fault) return "HVPS_OFF_REQUIRED";
+    if (p.phase!=IDLE || p.pending || notified || p.low_since) return "BUSY";
+    return p.active ? hvps_cathode_ready(&p.cathode) : NULL;
+}
+
+/* The hardware image changes before the deferred readback commits config.
+ * The protection audit can run between those two foreground steps. */
+void hvps_expect_cathode(uint32_t word)
+{
+    p.cathode=word;
 }
 
 const char *hvps_on_ready(unsigned mask)
@@ -140,13 +162,15 @@ static const char *audit(unsigned c)
     return e;
 }
 
-/* Off-state wiring test for EC7 HVOK (EXP3 GP1). No writes to IODIR,
+/* Off-state wiring test for the first selected HVOK. No writes to IODIR,
  * GPIO, OLAT, the DAC, or the cathode core, even on cleanup failure. */
 const char *diag_hvps_irq(char *out)
 {
-    enum { CHIP=2, HVOK=2 };
-    if (!(WIRED & BIT(6))) return "HVPS_NOT_CONNECTED";
     if (!hvps_initialized()) return "HVPS_INIT_REQUIRED";
+    unsigned wired=hvps_ec_mask(), k=0;
+    if (!wired) return "HVPS_EC_REQUIRED";
+    while (!(wired & BIT(k))) ++k;
+    const unsigned chip=k/3, hvok=BIT(2*(k%3)+1);
     if (!irq_ok) return "HVPS_IRQ_REQUIRED";
     if (hvps_power_held() || hvps_busy()) return "HVPS_ACTIVE";
     const char *e=hvps_job_ready();
@@ -160,50 +184,50 @@ const char *diag_hvps_irq(char *out)
         uint8_t level;
         e=get(c,MCP_GPIO,&level);
         if (e) return e;
-        if (level & PORT(lines(WIRED),c)) return "HVPS_NOT_OFF";
+        if (level & PORT(lines(wired),c)) return "HVPS_NOT_OFF";
     }
     if (hvps_intr_low()) return "HVPS_INTR_ACTIVE";
 
     mask_irq();
     notified=0;
     chain=-1;
-    e=put(CHIP,MCP_DEFVAL,HVOK);
-    if (!e) e=put(CHIP,MCP_INTCON,HVOK);
+    e=put(chip,MCP_DEFVAL,hvok);
+    if (!e) e=put(chip,MCP_INTCON,hvok);
     unsigned before=irq_count;
     if (!e) {
         enable_irq();
         if (notified || hvps_intr_low()) e="HVPS_INTR_ACTIVE";
-        else e=put(CHIP,MCP_GPINTEN,HVOK);
+        else e=put(chip,MCP_GPINTEN,hvok);
     }
     if (!e) {
         XTime start=now_ticks();
         while (!notified && now_ticks()-start < ms(2)) {}
         if (!notified || irq_count-before!=1U) e="HVPS_IRQ_MISSED";
         else if (!hvps_intr_low()) e="HVPS_IRQ_LEVEL";
-        else e=check(CHIP,MCP_INTF,HVOK);
+        else e=check(chip,MCP_INTF,hvok);
     }
     mask_irq();
     notified=0;
     /* Read the capture only after masking the source, then verify the
      * complete off image, including shared INTR. Attempt every cleanup. */
     uint8_t captured=0;
-    int bad=put(CHIP,MCP_GPINTEN,0)!=NULL;
-    bad |= get(CHIP,MCP_INTCAP,&captured)!=NULL;
-    bad |= put(CHIP,MCP_INTCON,0)!=NULL;
-    bad |= put(CHIP,MCP_DEFVAL,0)!=NULL;
-    bad |= audit(CHIP)!=NULL;
-    bad |= check(CHIP,MCP_INTF,0)!=NULL;
+    int bad=put(chip,MCP_GPINTEN,0)!=NULL;
+    bad |= get(chip,MCP_INTCAP,&captured)!=NULL;
+    bad |= put(chip,MCP_INTCON,0)!=NULL;
+    bad |= put(chip,MCP_DEFVAL,0)!=NULL;
+    bad |= audit(chip)!=NULL;
+    bad |= check(chip,MCP_INTF,0)!=NULL;
     if (bad || hvps_intr_low()) {
         p.fault="HVPS_IRQ_RESTORE";
-        p.uncertain=WIRED;
+        p.uncertain=hvps_ec_mask();
         hvps_save_levels(NULL,NULL,p.fault);
         return p.fault;
     }
     if (e) return e;
-    if (captured & HVOK) return "HVPS_IRQ_CAPTURE";
+    if (captured & hvok) return "HVPS_IRQ_CAPTURE";
     chain=1;
-    snprintf(out,RESPONSE_SIZE,"OK irq=pass irq_id=%u exp=3 ec=7 intf=0x02"
-             " intcap=0x%02x restored=1",(unsigned)IRQ,(unsigned)captured);
+    snprintf(out,RESPONSE_SIZE,"OK irq=pass irq_id=%u exp=%u ec=%u intf=0x%02x"
+             " intcap=0x%02x restored=1",(unsigned)IRQ,chip+1,k+1,hvok,(unsigned)captured);
     return NULL;
 }
 
@@ -240,12 +264,18 @@ static const char *drive_off(unsigned units)
 static void fail(const char *error)
 {
     mask_irq();
-    p.uncertain |= WIRED;
+    p.uncertain |= hvps_ec_mask();
     p.low_since = 0;
     p.fault = p.error = error;
     p.phase = IDLE;
-    (void)drive_off(WIRED);
+    (void)drive_off(hvps_ec_mask());
     hvps_save_levels(NULL, NULL, error);
+}
+
+void hvps_live_write_failed(const char *error)
+{
+    /* Do not replace a trip already being processed by the power owner. */
+    if (p.active && !p.fault) fail(error);
 }
 
 static void wait_for(enum phase phase, unsigned delay)
@@ -315,7 +345,7 @@ static unsigned process_lines(unsigned flags, unsigned levels, XTime now, const 
 static const char *sample(unsigned *levels)
 {
     uint8_t dir[EXP_CHIPS]={0}, gpio[EXP_CHIPS]={0}, flags[EXP_CHIPS]={0};
-    unsigned wired=lines(WIRED), fired=0, old=enabled();
+    unsigned wired=lines(hvps_ec_mask()), fired=0, old=enabled();
     *levels=0;
     for (unsigned c=0; c<EXP_CHIPS; ++c) {
         if (!PORT(wired,c)) continue;
@@ -455,10 +485,7 @@ void hvps_power_service(void)
     const char *e=NULL;
     if (p.phase==STOP) e=stop(p.selected,NULL);
     else {
-        if (p.active && p.phase!=VERIFY) {
-            const uint32_t manual=0x3ffffU;
-            e=hvps_cathode_ready(&manual);
-        }
+        if (p.active && p.phase!=VERIFY) e=hvps_cathode_ready(&p.cathode);
         if (!e) e=sample(&levels);
         if (!e && p.phase!=IDLE && now_ticks()>=p.deadline) e=advance(levels);
     }
@@ -492,7 +519,7 @@ void hvps_power_status(const unsigned *ec, unsigned count, char *out)
              p.fault ? p.fault : "none",irq_count);
     for (unsigned i=0; i<count; ++i) {
         unsigned k=ec[i]-1, b=2*k, mode=(p.watched>>b)&3U;
-        if (!(WIRED & BIT(k))) continue;
+        if (!(hvps_ec_mask() & BIT(k))) continue;
         n=strlen(out);
         snprintf(out+n, RESPONSE_SIZE-n,
                  " ec%u_protection=%s ec%u_hvon_events=%u ec%u_hvok_events=%u",

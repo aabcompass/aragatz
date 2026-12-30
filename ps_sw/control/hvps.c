@@ -4,6 +4,11 @@
 #include <string.h>
 
 #if AR_HAVE_HVPS
+/* Set explicitly by the operator after every ELF start. A zero value means
+ * the wiring is unspecified, never a request to probe floating inputs. */
+static unsigned connected_ecs;
+unsigned hvps_ec_mask(void) { return connected_ecs; }
+
 #define CATH_BASE XPAR_AXI_CATHODE_CTRL_BD_0_BASEADDR
 #define HK_BASE   XPAR_HV_HK_BD_0_BASEADDR
 enum {
@@ -323,7 +328,9 @@ static const char *format_ec_status(char *out, const struct gpio_sample *samples
     for (unsigned i=0; i<count; ++i) {
         unsigned id = ec[i], k = id-1U, shift = 2U*(k%3U);
         int n;
-        if (!(ARAGATZ_HVPS_EC_MASK & (1U<<k))) {
+        if (!connected_ecs) {
+            n = snprintf(out+used, RESPONSE_SIZE-used, " ec%u=unknown", id);
+        } else if (!(connected_ecs & (1U<<k))) {
             n = snprintf(out+used, RESPONSE_SIZE-used, " ec%u=not_connected", id);
         } else if (!samples) {
             n = snprintf(out+used, RESPONSE_SIZE-used, " ec%u=unknown", id);
@@ -387,16 +394,40 @@ const char *hvps_gpio_status(const unsigned *ec, unsigned count, char *out)
     }
     int n = snprintf(out, RESPONSE_SIZE,
                      "OK source=gpio_cache valid=%u sample_id=%u age_ms=%s error=%s hvps_ec_mask=0x%03x",
-                     valid, gpio_cache.sequence, age, gpio_cache.error ? gpio_cache.error : "none",
-                     (unsigned)ARAGATZ_HVPS_EC_MASK);
+                     valid, gpio_cache.sequence, age, !connected_ecs ? "HVPS_EC_REQUIRED" :
+                     gpio_cache.error ? gpio_cache.error : "none",
+                     hvps_ec_mask());
     if (n < 0 || (size_t)n >= RESPONSE_SIZE) return "RESPONSE_SIZE";
     return format_ec_status(out, valid ? gpio_cache.samples : NULL, ec, count);
 }
 #endif
 
+const char *hvps_init_ecs(unsigned mask, char *out)
+{
+    if (!mask || mask >= (1U << HVPS_ECS)) return "HVPS_EC";
+    if (hvps_busy()) return "BUSY";
+#if !ARAGATZ_HVPS_LAB
+    if (!hvps_initialized()) return "HVPS_INIT_REQUIRED";
+    if (hvps_power_held()) return "HVPS_ACTIVE";
+    const char *blocked = hvps_config_interlock();
+    if (blocked) return blocked;
+#endif
+    const char *error = hvps_spi_ready();
+    if (error) return error;
+    if (mask != connected_ecs) {
+#if !ARAGATZ_HVPS_LAB
+        memset(&gpio_cache, 0, sizeof gpio_cache);
+        hvps_wiring_changed();
+#endif
+        connected_ecs = mask;
+    }
+    snprintf(out, RESPONSE_SIZE, "OK hvps_ec_mask=0x%03x", connected_ecs);
+    return NULL;
+}
+
 static const char *format_gpio(const struct gpio_sample *samples, char *out)
 {
-    const unsigned connected = ARAGATZ_HVPS_EC_MASK;
+    const unsigned connected = hvps_ec_mask();
     int n = snprintf(out, RESPONSE_SIZE, "OK frames=18 restored=1 hvps_ec_mask=0x%03x", connected);
     if (n < 0 || (size_t)n >= RESPONSE_SIZE) return "RESPONSE_SIZE";
     size_t used = (size_t)n;
@@ -425,6 +456,9 @@ static const char *format_gpio(const struct gpio_sample *samples, char *out)
 
 const char *diag_hvps_gpio(char *out)
 {
+#if !ARAGATZ_HVPS_LAB
+    if (!connected_ecs) return "HVPS_EC_REQUIRED";
+#endif
     struct gpio_sample samples[EXP_CHIPS];
     const char *error = read_gpio(samples);
     if (!error) error = format_gpio(samples, out);
@@ -447,6 +481,7 @@ const char *hvps_job_ready(void)
 {
 #if !ARAGATZ_HVPS_LAB
     if (!boot_exp.attempted || boot_exp.error) return "HVPS_INIT_REQUIRED";
+    if (!connected_ecs) return "HVPS_EC_REQUIRED";
     if (!(Xil_In32(HK_BASE + HK_INTR_LEVEL) & 1U)) return "HVPS_INTR_ACTIVE";
 #endif
     return hvps_spi_ready();

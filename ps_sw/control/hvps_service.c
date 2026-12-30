@@ -62,6 +62,7 @@ static struct result last[HVPS_ECS];
 static struct {
     struct result result;
     unsigned mask, fields, frames;
+    int live;
     enum phase phase;
     struct image next;
     XTime written_at;
@@ -146,6 +147,7 @@ static const char *prepare(struct image *next, unsigned *fields, const unsigned 
 static void accept_job(unsigned fields, unsigned mask, enum phase phase, char *out)
 {
     job.phase = phase;
+    job.live = 0;
     if (!++job.result.id) ++job.result.id;
     job.mask = mask;
     job.fields = fields;
@@ -158,8 +160,9 @@ static void accept_job(unsigned fields, unsigned mask, enum phase phase, char *o
 #if !ARAGATZ_HVPS_LAB
 static const char *power_command(int on, unsigned mask, char *out)
 {
-    if (!mask || (mask & ~ARAGATZ_HVPS_EC_MASK)) return "HVPS_NOT_CONNECTED";
     if (!hvps_initialized()) return "HVPS_INIT_REQUIRED";
+    if (!hvps_ec_mask()) return "HVPS_EC_REQUIRED";
+    if (!mask || (mask & ~hvps_ec_mask())) return "HVPS_NOT_CONNECTED";
     if (!on) {
         /* Even a pending DAC/cathode job cannot defer an OFF. Never
          * resume the cancelled job, its unfinished fields stay unknown. */
@@ -191,6 +194,8 @@ const char *hvps_command(unsigned n, char **args, char *out)
     unsigned ec[HVPS_ECS], mask;
     unsigned count = hvps_select_ec(args[0], ec, &mask);
     if (!count) return "HVPS_EC";
+    if (!strcmp(args[1], "init"))
+        return n == 2 ? hvps_init_ecs(mask, out) : "SYNTAX";
     int config = !strcmp(args[1], "config");
     if (config || !strcmp(args[1], "status")) {
         if (n != 2) return "SYNTAX";
@@ -210,7 +215,7 @@ const char *hvps_command(unsigned n, char **args, char *out)
 #else
     if (!strcmp(args[1], "on") || !strcmp(args[1], "off")) {
         if (n!=2) return "SYNTAX";
-        if (!strcmp(args[0],"all")) mask=ARAGATZ_HVPS_EC_MASK;
+        if (!strcmp(args[0],"all")) mask=hvps_ec_mask();
         return power_command(!strcmp(args[1],"on"),mask,out);
     }
 #endif
@@ -222,7 +227,8 @@ const char *hvps_command(unsigned n, char **args, char *out)
     if (error) return error;
     if (hvps_busy()) return "BUSY";
 #if !ARAGATZ_HVPS_LAB
-    if (hvps_power_held()) return "HVPS_ACTIVE";
+    error = hvps_config_interlock();
+    if (error) return error;
 #endif
     if (mask != ALL_ECS) {
         if (fields & ~valid & DAC) return "HVPS_NEED_ALL_DAC";
@@ -240,6 +246,9 @@ const char *hvps_command(unsigned n, char **args, char *out)
 
     job.next = next;
     accept_job(fields,mask,fields & DAC ? SEND_DAC : WRITE_CATHODE,out);
+#if !ARAGATZ_HVPS_LAB
+    job.live = hvps_power_held();
+#endif
     return NULL;
 }
 
@@ -250,6 +259,14 @@ void hvps_service(void)
     const char *error = NULL;
 #if !ARAGATZ_HVPS_LAB
     hvps_power_service();
+    if (job.phase != IDLE && job.live) {
+        /* Service IRQ first. While a line is pending the protection owner
+         * alone uses SPI. Continue from the next unsent frame on recovery.
+         * A trip cancels the rest, OFF replaces the job outright. */
+        error = hvps_config_interlock();
+        if (error && !strcmp(error, "BUSY")) return;
+        if (error) goto done;
+    }
 #endif
     switch (job.phase) {
     case IDLE:
@@ -269,6 +286,9 @@ void hvps_service(void)
         error = hvps_cathode_write(job.next.cathode,
                                    (job.fields & ON) || job.mask == ALL_ECS ? NULL : &saved.cathode);
         if (error) break;
+#if !ARAGATZ_HVPS_LAB
+        hvps_expect_cathode(job.next.cathode);
+#endif
         job.written_at = now_ticks();
         job.phase = CHECK_CATHODE;
         return;
@@ -299,6 +319,15 @@ void hvps_service(void)
         return;
 #endif
     }
+#if !ARAGATZ_HVPS_LAB
+done:
+    if (error && job.live) {
+        /* INTR raced the guard before START/TRANSMIT. No transfer was
+         * attempted at this step. Let the power owner handle it first. */
+        if (!strcmp(error, "HVPS_INTR_ACTIVE")) return;
+        hvps_live_write_failed(error);
+    }
+#endif
     record(error ? "failed" : (job.fields & CATHODE) ? "written" : "sent", error);
     job.phase = IDLE;
 }

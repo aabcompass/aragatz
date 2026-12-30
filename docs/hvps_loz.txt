@@ -1,4 +1,4 @@
-HV на loz  |  Control 3.15-wdt  |  EC7, EC8, EC9
+HV на loz  |  Control 3.16-wdt  |  EC7, EC8, EC9
 В каталоге ~/xil_proj/aragatz выполняйте команды по одной.
 
 ВЫКЛЮЧИТЬ ВСЕ EC И ПРОВЕРИТЬ  (доступно и во время захвата)
@@ -25,27 +25,41 @@ accepted=1 означает приём. При result=pending повторяйт
 При hvon_only контролируется только HVON, даже если код вернулся к 3.
 Показания GPIO не заменяют измерение напряжения.
 
-ПОДГОТОВКА  (HV независимо заблокировано, логика под питанием)
+УСТАВКИ В ОДНУ СТРОКУ
+  ./host/aragatz hvps config -s
+  ./host/aragatz hvps config -s --ec 7,8,9
+Пример для трёх EC  DAC=2500,2500,2500 CATH=3,3,3
+Без --ec показаны все 9 позиций. В списке порядок соответствует --ec.
+U — код неизвестен, BUSY — задание выполняется, ! — ошибка.
+После записи сверяйте id и результат в полном config. Коды хранятся в PS.
+
+ПОСЛЕ КАЖДОЙ ЗАГРУЗКИ ELF  (HV заблокировано независимо, логика запитана)
 Защитите ФЭУ от света. Остановите генератор и захват, выгрузите банки.
   ./host/aragatz info
   ./host/aragatz status
   ./host/aragatz diag hvps
 Проверьте hvps_init=ok, boot_wdt=confirmed, gen0=0, пустые банки, ready=1.
-При hvps_irq_chain=untested один раз проверьте IRQ. Нужен irq=pass.
-  ./host/aragatz diag hvps --irq
+hvps_init=ok подтверждает настройку расширителей. Задайте подключённые EC.
+  ./host/aragatz hvps init --ec 7,8,9
+  ./host/aragatz devices
+Ожидается hvps_ec_mask=0x1c0. До init маска 0x000, включение запрещено.
+Автоопределения нет. В init слово all означает все девять EC.
+Смена списка сбрасывает данные GPIO и требует заново проверить IRQ.
 Обновите GPIO и проверьте три кода 0.
   ./host/aragatz diag hvps --gpio
   ./host/aragatz hvps status --ec all
-При любой ошибке подготовки не включайте HV.
+Если все три EC выключены, проверьте IRQ один раз.
+  ./host/aragatz diag hvps --irq
+  ./host/aragatz info
+Нужны irq=pass, restored=1 и hvps_irq_chain=pass.
+При ошибке подготовки не включайте HV. Не повторяйте тест автоматически.
 
 УСТАВКИ  (при заблокированном HV)
 После загрузки задайте все 9 кодов ЦАП. В примере код 2500 у EC7–EC9.
   ./host/aragatz hvps configure --ec all --dac 0,0,0,0,0,0,2500,2500,2500
   ./host/aragatz hvps config --ec all
 Сверьте id и коды. Ожидайте result=sent, frames=3, dac_known=1, error=none.
-Другие примеры для ЦАП (0…4095) и катодов (0…3). При on все катоды получат 3.
-  ./host/aragatz hvps configure --ec 8,9 --dac 2500
-  ./host/aragatz hvps configure --ec all --cathode 3
+Первый on задаст всем девяти катодам код 3. ADCV остаётся выключенным.
 
 КОРОТКАЯ ПРОВЕРКА  (оператор готов независимо снять HV)
 Сначала проверьте настройки без включения. Для группы замените 8 на 7,8,9.
@@ -63,3 +77,18 @@ accepted=1 означает приём. При result=pending повторяйт
 До запуска захвата проверьте result=on, active=0x1c0, fault=none,
 три кода 3 и защиту hvon_hvok. При тайм-ауте не повторяйте on.
 При ошибке или после работы выключите все EC и проверьте по первому разделу.
+
+ИЗМЕНЕНИЕ УСТАВОК ПРИ ВКЛЮЧЁННОМ HV
+Остановите генератор и захват, выгрузите банки. Проверьте полный status.
+Не меняйте список EC. Не запускайте --gpio и --irq при включённом HV.
+Примеры отдельных команд. Используйте согласованные коды для своего EC.
+  ./host/aragatz hvps configure --ec 8 --dac 2500
+  ./host/aragatz hvps configure --ec 7,8,9 --cathode 3
+  ./host/aragatz hvps configure --ec all --cathode 3,3,3,3,3,3,3,3,3
+ЦАП 0…4095, катоды 0…3. Один код на группу или список в порядке --ec.
+После каждой команды сверяйте id, error=none и result=sent для ЦАП
+или result=written для катодов. При pending повторяйте только config.
+  ./host/aragatz hvps config --ec all
+  ./host/aragatz hvps status --ec all
+Перед включением ещё одного EC нужны тройки на всех девяти катодах.
+При ошибке выключите все EC и проверьте по первому разделу.

@@ -119,6 +119,16 @@ class HvpsTest(unittest.TestCase):
             self.assertEqual(code, 2, log)
             self.assertEqual(cmds[:3], ["hvps 8 on", hv.STATUS, OFF])
 
+    def test_runtime_wiring(self):
+        replies = initial()
+        replies["info"]["firmware"] = "control-3.16-wdt"
+        replies["devices"]["hvps_ops"] += ",init"
+        self.assertEqual(hv.preflight(replies.__getitem__), 1)
+        for mask in ("0x000", "0x1ff", "0x040"):
+            replies["devices"]["hvps_ec_mask"] = mask
+            with self.assertRaises(ValueError):
+                hv.preflight(replies.__getitem__)
+
     def test_preflight(self):
         self.assertEqual(hv.preflight(initial().__getitem__), 1)
         for cmd, field, wrong in (

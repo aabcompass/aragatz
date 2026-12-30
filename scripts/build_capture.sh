@@ -33,14 +33,6 @@ if [[ $mode == control || $mode == control_wdt || $mode == hvps_lab ]]; then
     # Keep the generated echo main intact. Check PS before it starts lwIP
     # and keep the static GEM0 address even when the BSP includes DHCP.
     flags+=(-Wl,--wrap=outbyte -Wl,--wrap=main -Wl,--wrap=xemac_add -Wl,--wrap=dhcp_start)
-    # Physical wiring for power control and GPIO status. No effect on DAC or cathodes.
-    if [[ -v HVPS_EC_MASK ]]; then
-        if [[ ! $HVPS_EC_MASK =~ ^0[xX][[:xdigit:]]{1,3}$ ]] || (( HVPS_EC_MASK > 0x1ff )); then
-            echo "HVPS_EC_MASK must be hexadecimal in 0x000..0x1ff (bit 0 = EC1)." >&2
-            exit 2
-        fi
-        flags+=("-DARAGATZ_HVPS_EC_MASK=$HVPS_EC_MASK")
-    fi
     if [[ $mode == control_wdt ]]; then
         flags+=(-DARAGATZ_BOOT_WDT=1)
         echo "Boot watchdog: send aragatz info within 60 seconds of each ELF start."

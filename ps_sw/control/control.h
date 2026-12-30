@@ -18,25 +18,18 @@
 #if !AR_HAVE_HVPS
 #error "HVPS lab diagnostics require an XSA and BSP with both HVPS windows"
 #endif
-#define CONTROL_VERSION "3.15-lab"
+#define CONTROL_VERSION "3.16-lab"
 #elif ARAGATZ_BOOT_WDT
-#define CONTROL_VERSION "3.15-wdt"
+#define CONTROL_VERSION "3.16-wdt"
 void boot_wdt_start(void);
 void boot_wdt_confirm(void);
 int boot_wdt_confirmed(void);
 void boot_wdt_info(char *out);
 #else
-#define CONTROL_VERSION "3.15"
+#define CONTROL_VERSION "3.16"
 #endif
 
-/* Physical wiring for GPIO diagnostics and status. Bit 0 is EC1. */
 #define HVPS_ECS 9
-#ifndef ARAGATZ_HVPS_EC_MASK
-#define ARAGATZ_HVPS_EC_MASK (ARAGATZ_HVPS_LAB ? 0x000U : 0x1c0U)
-#endif
-#if ARAGATZ_HVPS_EC_MASK < 0 || ARAGATZ_HVPS_EC_MASK >= (1U << HVPS_ECS)
-#error "HVPS EC mask must fit EC1..EC9"
-#endif
 #define POOL_SIZE 0x10000000U
 #define MAX_BANK_BYTES (POOL_SIZE / 2U)
 /* The smallest legal bank consists of a single two-frame event. */

@@ -96,11 +96,17 @@ def check_pins(data, active=(), previous=None):
 
 
 def preflight(call, dac=DAC):
-    expect(call("info"), board="1", protocol="2", firmware="control-3.15-wdt",
+    info = call("info")
+    if info.get("firmware") not in ("control-3.15-wdt", "control-3.16-wdt"):
+        raise ValueError("expected Control 3.15-wdt or 3.16-wdt")
+    expect(info, board="1", protocol="2",
            channels="1", boot_wdt="confirmed", hvps_init="ok", hvps_irq="61",
            hvps_irq_test="pass", hvps_irq_chain="pass")
     expect(call("diag ps"), ps="ok", pl="ready")
-    expect(call("devices"), hvps_ec_mask="0x1c0", hvps_ops="status,config,configure,on,off")
+    ops = "status,config,configure,on,off"
+    if info["firmware"] == "control-3.16-wdt":
+        ops += ",init"
+    expect(call("devices"), hvps_ec_mask="0x1c0", hvps_ops=ops)
     state = call("status")
     expect(state, gen0="0", d1_error="0")
     capture = int(state.get("d1", "-1")) & 15

@@ -28,6 +28,44 @@ class HvpsTest(unittest.TestCase):
                 out, err = client.communicate(timeout=4)
                 return client.returncode, out, err
 
+    def test_init(self):
+        for ec, mask in (("7,8,9", "0x1c0"), ("5", "0x010"), ("all", "0x1ff")):
+            code, out, err = self.exchange(["init", "--ec", ec], f"hvps {ec} init\n".encode(),
+                f"OK hvps_ec_mask={mask}\n".encode(), ("hvps",))
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(out), {"hvps_ec_mask": mask})
+        for args in ("init", "init --ec 0", "init --ec 7,7", "init --ec 7 --ec 8",
+                     "init --ec all --dac 0", "config", "config -s --ec 10"):
+            result = subprocess.run([sys.executable, str(CLI), "--board", "127.0.0.1",
+                                     "hvps", *args.split()], capture_output=True, timeout=4)
+            self.assertEqual(result.returncode, 2, args)
+
+    def test_config_short(self):
+        reply = ("OK result=pending dac_known=1 cathode_known=1 error=none" +
+                 "".join(f" ec{i}_dac=4095 ec{i}_cathode=3" for i in range(1, 10)) + "\n")
+        code, out, err = self.exchange(["config", "-s"], b"hvps all config\n",
+                                      reply.encode(), ("hvps",), as_json=False)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out, "DAC=" + ",".join(["4095"] * 9) + " CATH=3,3,3,3,3,3,3,3,3 BUSY\n")
+        self.assertLess(len(out), 80)
+        for data, expected in (
+                ("result=written dac_known=1 cathode_known=1 ec7_dac=2500 ec9_dac=0 "
+                 "ec7_cathode=2 ec9_cathode=1", "DAC=0,2500 CATH=1,2"),
+                ("result=sent dac_known=1 cathode_known=0 ec7_dac=2 ec9_dac=1", "DAC=1,2 CATH=U,U"),
+                ("result=failed dac_known=0 cathode_known=0 error=READBACK", "DAC=U,U CATH=U,U !"),
+                ("result=sent dac_known=1 cathode_known=0 ec7_dac=4096 ec9_dac=1", None)):
+            code, out, err = self.exchange(["config", "--short", "--ec", "9,7"],
+                b"hvps 9,7 config\n", f"OK {data}\n".encode(), ("hvps",), as_json=False)
+            if expected is None:
+                self.assertNotEqual(code, 0)
+                self.assertFalse(out)
+            else:
+                self.assertEqual(code, 0, err)
+                self.assertEqual(out, expected + "\n")
+        result = subprocess.run([sys.executable, str(CLI), "--board", "127.0.0.1",
+                                "--json", "hvps", "config", "-s"], capture_output=True, timeout=4)
+        self.assertEqual(result.returncode, 2)
+
     def test_irq(self):
         code, out, err = self.exchange(["--irq"], b"diag hvps irq\n",
             b"OK irq=pass irq_id=61 exp=3 ec=7 intf=0x02 intcap=0x00 restored=1\n")

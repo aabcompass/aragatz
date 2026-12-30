@@ -300,19 +300,24 @@ control-2.1 or later.""")
 
 def hvps_commands(groups):
     group = command(groups, "hvps", "Inspect EC pins, configure codes and control high voltage.",
-                    "Control 3.15 and 3.15-wdt report saved pin levels via status and job "
-                    "results via config. Independently disable HV before writing codes. "
+                    "On Control 3.16, declare wired ECs after boot with 'hvps init --ec ...'. "
+                    "Status reports pin levels, config reports codes and job results. "
                     "Disconnect the HV module for lab firmware.")
     ops = subcommands(group)
     for name, summary in (
+        ("init", "Declare wired ECs for this boot without reprogramming the expanders."),
         ("status", "Read saved EC pin levels and age, or lab job results."),
         ("config", "Read job ID, result and saved codes from PS memory."),
         ("on", "Enable the selected connected ECs and monitor their pins."),
         ("off", "Disable the selected ECs and cancel unfinished jobs."),
-        ("configure", "Write DAC or manual cathode codes with HV independently disabled."),
+        ("configure", "Write DAC or manual cathode codes. Can change live HV on Control 3.16."),
     ):
         details = None
-        if name == "on":
+        if name == "init":
+            details = ("With HV independently disabled and capture idle, select all physically "
+                       "connected ECs, e.g. --ec 7,8,9 on loz. 'all' means all nine. "
+                       "Changing the selection invalidates cached GPIO and the IRQ chain test.")
+        elif name == "on":
             details = ("High voltage. Requires successful initialization, IRQ test and a known "
                        "nine-channel DAC image. Sets all nine cathodes to 3, leaves ADCV off. "
                        "Code 1 monitors HVON only. Check config and status after acceptance or timeout. "
@@ -321,7 +326,7 @@ def hvps_commands(groups):
             details = ("Cancel a pending start and disable the selected ECs. 'all' selects wired ECs. "
                        "Check config and status. Digital pin readback cannot verify absence of voltage.")
         elif name == "status":
-            details = ("Control 3.15 and 3.15-wdt read PS memory without SPI. Check valid and "
+            details = ("Control 3.16 and 3.16-wdt read PS memory without SPI. Check valid and "
                        "age_ms. The power service or 'diag hvps --gpio' refreshes the data. "
                        "See 'diag hvps --help' before reading GPIO. The codes describe pin "
                        "levels only. Lab firmware reports job results instead.")
@@ -330,18 +335,22 @@ def hvps_commands(groups):
                        "completed DAC frames. 'written' reports verified cathode AXI registers. "
                        "Frames count DAC transfers only. No output voltage is measured.")
         else:
-            details = ("Independently disable HV and stop capture and generation. Control 3.15 "
-                       "and 3.15-wdt require hvps_init=ok. Initialize all nine codes for each "
+            details = ("Stop capture and generation, drain all banks. Control 3.16 and 3.16-wdt "
+                       "accept live changes after hvps init. Initialize all nine codes for each "
                        "field before partial updates. Mixed jobs send DAC frames first. "
                        "Check the returned id with 'hvps config --ec all'.")
         parser = command(ops, name, summary, details)
         parser.allow_abbrev = False
-        parser.add_argument("--ec", action="append", required=name != "status", metavar="EC",
+        parser.add_argument("--ec", action="append", required=name not in ("status", "config"), metavar="EC",
                             help="all or a comma-separated list of distinct EC numbers (1..9).")
         if name == "status":
             parser.add_argument("-s", "--short", action="store_true",
                                 help="One line of pin codes, default --ec all. '-' disconnected, "
                                      "U unknown, ! check full status. Without -s, --ec is required.")
+        elif name == "config":
+            parser.add_argument("-s", "--short", action="store_true",
+                                help="One line of DAC and cathode codes in EC order. U unknown, "
+                                     "! failed. Defaults to all. Without -s, --ec is required.")
         if name == "configure":
             parser.add_argument("--dac", action="append", metavar="CODE",
                                 help="Decimal 0..4095, one value or one per EC in order. "
@@ -352,7 +361,7 @@ def hvps_commands(groups):
 
 
 def validate_hvps(parser, args):
-    if args.op == "status" and args.short:
+    if args.op in ("status", "config") and args.short:
         if args.json:
             parser.error("--short and --json are separate output formats")
         if args.ec is None:
@@ -386,6 +395,31 @@ def validate_hvps(parser, args):
                 or int(code) > limit for code in codes):
             parser.error(f"--{field} requires one decimal code 0..{limit} or one per selected EC")
         setattr(args, field, values[0])
+
+
+def format_hvps_config_short(data, selection):
+    """Keep all nine 12-bit codes and cathode levels on one terminal line."""
+    numbers = "123456789" if selection == "all" else selection.split(",")
+
+    def values(field, limit):
+        known = data.get(field + "_known")
+        if known not in ("0", "1"):
+            raise ValueError(f"missing or invalid {field}_known")
+        codes = []
+        for n in numbers:
+            if known == "0":
+                codes.append("U")
+                continue
+            code = data.get(f"ec{n}_{field}", "")
+            if not code.isdecimal() or len(code) > len(str(limit)) or int(code) > limit:
+                raise ValueError(f"invalid {field} code for EC{n}")
+            codes.append(code)
+        return ",".join(codes)
+
+    suffix = " BUSY" if data.get("result") == "pending" else ""
+    if data.get("result") == "failed" or data.get("error", "none") != "none":
+        suffix = " !"
+    return f"DAC={values('dac', 4095)} CATH={values('cathode', 3)}{suffix}"
 
 
 def format_hvps_short(data, selection):
@@ -460,7 +494,7 @@ Use ./host/aragatz-read -h for data transfer and file rotation.""",
     p.add_argument("--json", action="store_true", help="Print the result as JSON.")
     groups = subcommands(p, "group")
     command(groups, "info", "Show board identity, firmware and boot diagnostics.", """\
-On Control 3.15 check hvps_init independently of boot_wdt and PL readiness.
+On Control 3.16 check hvps_init independently of boot_wdt and PL readiness.
 Startup writes the MCP23S08 expanders once on a compatible board, including
 after a watchdog reset. This query only reports the saved result.
 Without the HV module a readback failure is expected.""")
@@ -468,7 +502,7 @@ Without the HV module a readback failure is expected.""")
 Stage the intended BIT and ELF on TFTP first. Ensure HV is off independently.
 Stop Capture and the generator, drain all banks and stop the reader.
 The client confirms once. Verify the next boot in the TFTP log.
-Control 3.15 initializes all three HVPS expanders on each compatible boot.
+Control 3.16 initializes all three HVPS expanders on each compatible boot.
 On a JTAG-only bench the board can require a new cold load.""")
     command(groups, "devices", "List devices, IP versions and supported operations.")
     command(groups, "status", "Show device status, bank states and errors.")
@@ -490,11 +524,11 @@ The FCLK0 value assumes a 100/3 MHz reference. PL readiness covers the
 Capture and generator layout checks, not bitstream identity or DDR tests.""")
     hvps = command(tests, "hvps", "Inspect HVPS registers or read the expanders.", """\
 The default request reads AXI registers and reports the saved HVPS boot
-result on Control 3.15. READY refers to the selected SPI
+result on Control 3.16. READY refers to the selected SPI
 engine, intr_level is active low. HVON and HVOK require external feedback.
 GPIO and INTCAP can acknowledge interrupts. --gpio checks all three expanders
-before GPIO. --irq temporarily changes EXP3 interrupt settings and reads
-INTCAP. It requires EC7 connected, independently inhibited HV and idle ECs.
+before GPIO. --irq tests the first wired EC and temporarily changes its
+expander's interrupt settings. It requires independently inhibited HV.
 Verify HV is off independently, stop capture and the generator, drain banks.
 Use --axi and --spi only on the bench with the HV module disconnected.""")
     hvps.allow_abbrev = False
@@ -508,7 +542,7 @@ Use --axi and --spi only on the bench with the HV module disconnected.""")
     test.add_argument("--snapshot", action="store_true",
                       help="Control 3.9. Read nine MCP23S08 registers per address (27 SPI reads).")
     test.add_argument("--irq", action="store_true",
-                      help="Control 3.15. Exercise EXP3 HVOK EC7 to IRQ 61 with HV independently disabled.")
+                      help="Exercise HVOK on the first wired EC to IRQ 61 with HV independently disabled.")
     test.add_argument("--gpio", action="store_true",
                       help="Read GPIO on Control 3.10+. Refreshes saved pin levels on regular and WDT builds since 3.11.")
     hp0 = command(tests, "hp0", "Test DDR bank boundaries and address aliasing through HP0.", """\
@@ -620,6 +654,8 @@ def main():
         print(json.dumps(result,sort_keys=True))
     elif args.group == "hvps" and args.op == "status" and args.short:
         print(format_hvps_short(result, args.ec))
+    elif args.group == "hvps" and args.op == "config" and args.short:
+        print(format_hvps_config_short(result, args.ec))
     elif args.group == "ddr" and args.op == "toc":
         print(format_toc(result))
     else:

@@ -24,13 +24,13 @@ class ModelTest(unittest.TestCase):
     def test_hvps_lab(self):
         self.run_controller(1, lab=True, dhcp=True)
 
-    def test_gpio_all_channels(self):
-        self.run_controller(1, mask=0x1ff)
+    def test_runtime_all_channels(self):
+        self.run_controller(1, all_ecs=True)
 
     def test_boot_watchdog(self):
         self.run_controller(1, wdt=True, dhcp=True)
 
-    def run_controller(self, channels, lab=False, dhcp=False, mask=None, wdt=False):
+    def run_controller(self, channels, lab=False, dhcp=False, all_ecs=False, wdt=False):
         with tempfile.TemporaryDirectory() as tmp:
             include = Path(tmp)
             (include / "lwip").mkdir()
@@ -44,7 +44,6 @@ class ModelTest(unittest.TestCase):
             subprocess.run([
                 "cc", "-Wall", "-Wextra", "-Werror", "-O2", "-no-pie", "-DARAGATZ_HOST_TEST",
                 f"-DLWIP_DHCP={int(dhcp)}", f"-DARAGATZ_BOOT_WDT={int(wdt)}",
-                *([f"-DARAGATZ_HVPS_EC_MASK={mask:#x}"] if mask is not None else []),
                 *(["-DARAGATZ_TEST_THREE"] if channels == 3 else []),
                 *(["-DARAGATZ_HVPS_LAB=1"] if lab else []),
                 "-I", str(include), "-I", str(APP), "-I", str(APP/"tests"),
@@ -73,16 +72,19 @@ class ModelTest(unittest.TestCase):
             if wdt:
                 cases.extend(["wdt_early", "wdt_timeout", "wdt_confirm", "wdt_route", "wdt_busy",
                               "wdt_arm_error", "wdt_stop_error", "wdt_other", "wdt_repeat", "wdt_gpio"])
-            if mask is not None:
+            if all_ecs:
                 cases = ["gpio"]
             if channels == 1 and not lab:
                 cases.extend(["ec_status", "cathode", "manual", "dac_skip", "dac_intr", "dac_timeout", "dac_restore"])
-                cases.extend(["power_group", "power_cancel", "power_code1", "power_irq", "power_trip",
+                cases.extend(["power_live_dac", "power_live_cath", "power_live_mixed",
+                              "power_live_fail", "power_live_cancel", "power_live_trip"])
+                cases.extend(["power_wiring", "power_group", "power_cancel", "power_code1", "power_irq", "power_trip",
                               "power_limit", "power_noirq", "power_failed", "power_capture", "power_nolatch",
                               "power_verify", "power_drift", "power_timeout", "power_extend", "power_partial",
                               "power_missing_irq", "power_manual", "power_test_ok",
                               "power_test_missed", "power_test_restore"])
             for case in cases:
                 with self.subTest(case=case):
-                    subprocess.run([str(exe)], env=dict(os.environ, AR_MODEL_CASE=case),
+                    subprocess.run([str(exe)], env=dict(os.environ, AR_MODEL_CASE=case,
+                                                   AR_MODEL_ECS="all" if all_ecs else "7,8,9"),
                                    check=True, timeout=10)

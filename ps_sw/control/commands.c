@@ -234,10 +234,10 @@ static const char *dispatch(unsigned n,char **a,char *out)
         if (devices) APPEND(" capture_ops=config,configure,start,stop,trigger,status,stats,clear-errors,clear-stats gen_ops=config,configure,start,stop,pause,resume,status,stats,clear-stats");
 #if AR_HAVE_HVPS
         if (devices) APPEND(" hvps_diag=read,axi,%sexpanders,snapshot,gpio%s"
-                            " hvps_ops=status,config,configure%s hvps_fields=dac,cathode hvps_ec_mask=0x%03x",
+                            " hvps_ops=status,config,configure%s,init hvps_fields=dac,cathode hvps_ec_mask=0x%03x",
                             ARAGATZ_HVPS_LAB ? "spi," : "", ARAGATZ_HVPS_LAB ? "" : ",irq",
                             ARAGATZ_HVPS_LAB ? "" : ",on,off",
-                            (unsigned)ARAGATZ_HVPS_EC_MASK);
+                            hvps_ec_mask());
 #endif
         return NULL;
     }
