@@ -80,10 +80,9 @@ static unsigned started, remaining, skip_frame, stuck_frame, bad_setup, bad_rest
 static uint32_t frames[39][4];
 static unsigned gpio_model, intr_after;
 static uint8_t mcp[3][11];
-#if ARAGATZ_HVPS_LAB
 static unsigned cath_writes, cath_offset[8], cath_fail;
 static uint32_t cath_value[8];
-#else
+#if !ARAGATZ_HVPS_LAB
 static int dac_model;
 #endif
 /* Model the shared CS. While HAEN is clear a chip listens at address 0.
@@ -317,8 +316,8 @@ void Xil_Out32(UINTPTR a,uint32_t value) {
     ++pl_accesses;
 #if AR_HAVE_HVPS
     if (a >= 0x43c00000 && a < 0x43c30000) {
-#if ARAGATZ_HVPS_LAB
         if (a<0x43c00034) {
+            assert(!at_boot && hvps_busy());
             unsigned off = a-0x43c00000;
             assert(off==0 || off==8 || off==24 || off==48);
             assert(!(cath[1]&1) && cath_writes<8);
@@ -329,7 +328,6 @@ void Xil_Out32(UINTPTR a,uint32_t value) {
             if (cath_writes!=cath_fail) cath[off/4]=value;
             return;
         }
-#endif
         if (a>=0x43c20000 && a<0x43c20020) {
             ++hv_writes;
             spi_write(a-0x43c20000,value);
@@ -392,8 +390,8 @@ static void check_hvps(void) {
 #if AR_HAVE_HVPS
     cmd("hvps all on","ERR HVPS_LAB_ONLY");
     cmd("hvps all off","ERR HVPS_LAB_ONLY");
-    cmd("hvps all configure cathode 0","ERR HVPS_LAB_ONLY");
 #else
+    cmd("hvps all configure cathode 0","ERR HVPS_UNAVAILABLE");
     cmd("hvps all config","ERR HVPS_UNAVAILABLE");
     cmd("hvps all configure dac 0","ERR HVPS_UNAVAILABLE");
 #endif
@@ -402,7 +400,7 @@ static void check_hvps(void) {
 #if ARAGATZ_HVPS_LAB
     assert(strstr(devices," hvps_diag=read,axi,spi,expanders,snapshot,gpio hvps_ops="));
 #else
-    assert(strstr(devices," hvps_diag=read,axi,expanders,snapshot,gpio hvps_ops=status,config,configure hvps_fields=dac hvps_ec_mask="));
+    assert(strstr(devices," hvps_diag=read,axi,expanders,snapshot,gpio hvps_ops=status,config,configure hvps_fields=dac,cathode hvps_ec_mask="));
 #endif
     char mask[40];
     snprintf(mask,sizeof mask," hvps_ec_mask=0x%03x",(unsigned)ARAGATZ_HVPS_EC_MASK);
@@ -519,10 +517,8 @@ static void check_dac_job(void) {
     char out[RESPONSE_SIZE];
     const char *zero="hvps all configure dac 0";
     unsigned before=pl_accesses;
-    cmd("hvps 9,7 config","OK id=0 result=idle frames=0 dac_known=0 error=none ec9_dac=unknown ec7_dac=unknown");
+    cmd("hvps 9,7 config","OK id=0 result=idle frames=0 dac_known=0 cathode_known=0 error=none ec9_dac=unknown ec7_dac=unknown");
     cmd("hvps 7,9 configure dac 0","ERR HVPS_NEED_ALL_DAC");
-    cmd("hvps all configure dac 1 cathode 0","ERR HVPS_LAB_ONLY");
-    cmd("hvps all configure cathode 0 dac 1","ERR HVPS_LAB_ONLY");
     cmd("hvps all configure dac 0,1,2,3,4,5,6,7,4096","ERR HVPS_DAC");
     cmd("hvps all configure dac 1 dac 2","ERR SYNTAX");
     cmd("hvps 7,7 configure dac 1","ERR HVPS_EC");
@@ -559,12 +555,14 @@ static void check_dac_job(void) {
             assert(frames[row][col]==((0x30U | (1U<<row))<<16));
         if (!row) {
             cached_status("hvps 7 config",out);
-            assert(!strcmp(out,"OK id=1 result=pending frames=1 dac_known=0 error=none ec7_dac=unknown"));
+            assert(!strcmp(out,"OK id=1 result=pending frames=1 dac_known=0 cathode_known=0 error=none ec7_dac=unknown ec7_cathode=unknown"));
         }
     }
     cached_status("hvps all config",out);
-    assert(!strcmp(out,"OK id=1 result=sent frames=3 dac_known=1 error=none"
-                " ec1_dac=0 ec2_dac=0 ec3_dac=0 ec4_dac=0 ec5_dac=0 ec6_dac=0 ec7_dac=0 ec8_dac=0 ec9_dac=0"));
+    assert(!strcmp(out,"OK id=1 result=sent frames=3 dac_known=1 cathode_known=0 error=none"
+                " ec1_dac=0 ec2_dac=0 ec3_dac=0 ec4_dac=0 ec5_dac=0 ec6_dac=0 ec7_dac=0 ec8_dac=0 ec9_dac=0"
+                " ec1_cathode=unknown ec2_cathode=unknown ec3_cathode=unknown ec4_cathode=unknown"
+                " ec5_cathode=unknown ec6_cathode=unknown ec7_cathode=unknown ec8_cathode=unknown ec9_cathode=unknown"));
     cached_status("hvps 9,7 status",out);
     assert(strstr(out,"source=gpio_cache valid=1 sample_id=1 ") && strstr(out,"ec9=off") && strstr(out,"ec7=off"));
     started=0;
@@ -575,7 +573,7 @@ static void check_dac_job(void) {
                                    {0,0x340000,0x340000,0x34fff0}};
     assert(started==3 && !memcmp(frames,expected,sizeof expected));
     cmd("hvps 9,7 configure dac 0,1,2","ERR HVPS_DAC");
-    cmd("hvps 9,8,7 config","OK id=2 result=sent frames=3 dac_known=1 error=none ec9_dac=4095 ec8_dac=0 ec7_dac=123");
+    cmd("hvps 9,8,7 config","OK id=2 result=sent frames=3 dac_known=1 cathode_known=0 error=none ec9_dac=4095 ec8_dac=0 ec7_dac=123");
 
     started=0;
     if (!strcmp(scenario(),"dac_timeout")) stuck_frame=2;
@@ -587,10 +585,10 @@ static void check_dac_job(void) {
     assert(!hvps_busy() && started==(intr_after || bad_restore ? 1U : 2U));
     cached_status("hvps 7 config",out);
     assert(strstr(out,"id=3 result=failed ") && strstr(out,"dac_known=0") && strstr(out,"ec7_dac=unknown"));
-    assert(strstr(out,bad_restore ? "frames=0 dac_known=0 error=HVPS_SPI_RESTORE" :
-                      intr_after ? "frames=1 dac_known=0 error=HVPS_INTR_ACTIVE" :
-                      stuck_frame ? "frames=1 dac_known=0 error=HVPS_DAC_TIMEOUT" :
-                                    "frames=1 dac_known=0 error=HVPS_DAC_UNCONFIRMED"));
+    assert(strstr(out,bad_restore ? "frames=0 dac_known=0 cathode_known=0 error=HVPS_SPI_RESTORE" :
+                      intr_after ? "frames=1 dac_known=0 cathode_known=0 error=HVPS_INTR_ACTIVE" :
+                      stuck_frame ? "frames=1 dac_known=0 cathode_known=0 error=HVPS_DAC_TIMEOUT" :
+                                    "frames=1 dac_known=0 cathode_known=0 error=HVPS_DAC_UNCONFIRMED"));
     cmd("hvps 7 configure dac 0","ERR HVPS_NEED_ALL_DAC");
     if (stuck_frame || bad_restore) {
         cmd(zero,"ERR HVPS_SPI_LOCKED");
@@ -600,7 +598,7 @@ static void check_dac_job(void) {
         cmd(zero,"OK accepted=1 id=4");
         for (int i=0; i<4; ++i) transfer_data();
         assert(started==3 && !memcmp(hk,original,sizeof hk));
-        cmd("hvps 7 config","OK id=4 result=sent frames=3 dac_known=1 error=none ec7_dac=0");
+        cmd("hvps 7 config","OK id=4 result=sent frames=3 dac_known=1 cathode_known=0 error=none ec7_dac=0");
     }
     printf("PASS: %s DAC job, GPIO cache and failure handling\n",scenario());
 }
@@ -850,11 +848,15 @@ static void check_dac(void) {
     puts("PASS: expander reads, DAC validation, grouping, snapshots, exclusion and recovery");
 }
 
+#endif
+
+#if AR_HAVE_HVPS
 static void finish_hvps(void) {
     for (unsigned i=0; i<24 && hvps_busy(); ++i) transfer_data();
     assert(!hvps_busy());
 }
 
+#if ARAGATZ_HVPS_LAB
 static void check_cathode(void) {
     unsigned reads=hv_reads, writes=hv_writes;
     cmd("hvps 1 configure cathode 1","ERR HVPS_NEED_ALL_CATHODE");
@@ -939,12 +941,15 @@ static void check_cathode(void) {
     puts("PASS: manual cathode words, guarded GTU start, transport failures and combined jobs");
 }
 
+#endif
+
 static void check_cathode_start(void) {
+    hk[3]=1;
     cath[6]=0; cath[12]=0;
     cmd("hvps 1 configure cathode 1","ERR HVPS_NEED_ALL_CATHODE");
     cmd("hvps all configure cathode 0,1,2,3,0,1,2,3,1","OK accepted=1 id=1");
     finish_hvps();
-    cmd("hvps 1 status","OK id=1 result=written frames=0 dac_known=0 cathode_known=1 error=none");
+    cmd("hvps 1 config","OK id=1 result=written frames=0 dac_known=0 cathode_known=1 error=none");
     cmd("hvps 9,4,1 configure cathode 2,0,3","OK accepted=1 id=2");
     finish_hvps();
     assert(!started && cath_writes==8 && cath[6]==3 && cath[12]==9 && (cath[0]&0x3ffff)==0x2e427);
@@ -957,7 +962,7 @@ static void check_cathode_start(void) {
         cath[0]=cath[2]=cath[6]=cath[12]=0;
         cmd("hvps all configure cathode 1","OK accepted=1");
         finish_hvps();
-        char line[]="hvps 1 status", out[RESPONSE_SIZE], expected[80];
+        char line[]="hvps 1 config", out[RESPONSE_SIZE], expected[80];
         command(line,out);
         snprintf(expected,sizeof expected,"cathode_known=0 error=HVPS_CATHODE_%s",errors[cath_fail]);
         assert(strstr(out,"result=failed") && strstr(out,expected));
@@ -970,6 +975,98 @@ static void check_cathode_start(void) {
     puts("PASS: cathode-only startup and failure of each of the five AXI writes");
 }
 
+#if !ARAGATZ_HVPS_LAB
+static void check_manual_job(void) {
+    char out[RESPONSE_SIZE];
+    const char *all3="hvps all configure cathode 3";
+    const char *both="hvps all configure dac 0 cathode 3";
+    unsigned before=pl_accesses;
+    cmd("hvps 7 configure cathode 3","ERR HVPS_NEED_ALL_CATHODE");
+    cmd("hvps all configure dac 0 cathode 4","ERR HVPS_CATHODE");
+    cmd("hvps all configure cathode 3 dac 4096","ERR HVPS_DAC");
+    cmd("hvps all configure cathode 3 cathode 2","ERR SYNTAX");
+    assert(pl_accesses==before);
+    cmd(all3,"ERR HVPS_INTR_ACTIVE");
+    gpio_fixture();
+    mcp[2][9]=0;
+    cmd("diag hvps gpio","OK frames=18 restored=1");
+    started=0;
+    cmd(both,"ERR HVPS_CATHODE_TIMING");
+    cath[6]&=~31U; cath[12]&=~0xffffU;
+    cath[1]|=1; cmd(both,"ERR HVPS_ADCV_ACTIVE"); cath[1]&=~1U;
+    cath[2]|=2; cmd(all3,"ERR HVPS_CATHODE_BUSY"); cath[2]&=~2U;
+    GREG(GEN_STATUS)=1; cmd(all3,"ERR BUSY"); GREG(GEN_STATUS)=0;
+    channels[0].used=1; cmd(all3,"ERR BUSY"); channels[0].used=0;
+    assert(!started && !cath_writes && !hvps_busy());
+
+    /* First remote test: the same nine codes as HV_setCathodeVoltageAll3. */
+    cmd(all3,"OK accepted=1 id=1");
+    assert(!cath_writes && hvps_busy() && !strcmp(reboot_check(),"BUSY"));
+    cmd("gen start","ERR BUSY");
+    cmd("diag hvps gpio","ERR BUSY");
+    cmd("hvps all configure dac 0","ERR BUSY");
+    transfer_data();
+    const unsigned offsets[]={24,0,8,8,48};
+    const uint32_t values[]={0xffffffe3U,0xffffffffU,0xfffffffdU,0xfffffffcU,0xffff0009U};
+    assert(!started && cath_writes==5 && !memcmp(cath_offset,offsets,sizeof offsets));
+    assert(!memcmp(cath_value,values,sizeof values));
+    cached_status("hvps 7 config",out);
+    assert(strstr(out,"id=1 result=pending frames=0 dac_known=0 cathode_known=0"));
+    finish_hvps();
+    cached_status("hvps 9,7 config",out);
+    assert(!strcmp(out,"OK id=1 result=written frames=0 dac_known=0 cathode_known=1 error=none"
+                       " ec9_dac=unknown ec7_dac=unknown ec9_cathode=3 ec7_cathode=3"));
+    cached_status("hvps 9,7 status",out);
+    assert(strstr(out,"source=gpio_cache valid=1 sample_id=1 ") && strstr(out,"ec9=off") && strstr(out,"ec7=off"));
+    cmd("hvps 7 configure cathode 0 dac 2","ERR HVPS_NEED_ALL_DAC");
+    cath_writes=0;
+    cmd("hvps 9,7 configure cathode 1,2","OK accepted=1 id=2");
+    finish_hvps();
+    assert(!started && cath_writes==3 && (cath[0]&0x3ffff)==0x1efff);
+    cmd("hvps 7,8,9 config","OK id=2 result=written frames=0 dac_known=0 cathode_known=1 error=none"
+        " ec7_dac=unknown ec8_dac=unknown ec9_dac=unknown ec7_cathode=2 ec8_cathode=3 ec9_cathode=1");
+
+    /* Check conditions again after admission and after DAC completion. */
+    cath_writes=0;
+    cmd(all3,"OK accepted=1 id=3");
+    hk[3]=0; finish_hvps(); hk[3]=1;
+    assert(!started && !cath_writes && (cath[0]&0x3ffff)==0x1efff);
+    cmd("hvps 7 config","OK id=3 result=failed frames=0 dac_known=0 cathode_known=0 error=HVPS_INTR_ACTIVE");
+    cmd("hvps 7 configure cathode 3","ERR HVPS_NEED_ALL_CATHODE");
+    dac_model=1; intr_after=3;
+    cmd(both,"OK accepted=1 id=4");
+    finish_hvps();
+    assert(started==3 && !cath_writes);
+    cmd("hvps 9 config","OK id=4 result=failed frames=3 dac_known=1 cathode_known=0 error=HVPS_INTR_ACTIVE");
+    started=intr_after=0; skip_frame=2;
+    cmd(both,"OK accepted=1 id=5");
+    finish_hvps();
+    assert(started==2 && !cath_writes);
+    cmd("hvps 9 config","OK id=5 result=failed frames=1 dac_known=0 cathode_known=0 error=HVPS_DAC_UNCONFIRMED");
+    started=skip_frame=0;
+    cmd(both,"OK accepted=1 id=6");
+    for (unsigned i=0; i<3; ++i) transfer_data();
+    assert(started==3 && !cath_writes);
+    finish_hvps();
+    assert(started==3 && cath_writes==3 && (cath[0]&0x3ffff)==0x3ffff);
+    cmd("hvps 7 config","OK id=6 result=written frames=3 dac_known=1 cathode_known=1 error=none ec7_dac=0 ec7_cathode=3");
+    started=cath_writes=0;
+    cath[0]^=1;
+    cmd("hvps 7 configure dac 1 cathode 1","ERR HVPS_CATHODE_CHANGED");
+    cmd("hvps 7 configure cathode 0","ERR HVPS_NEED_ALL_CATHODE");
+    cmd(all3,"OK accepted=1 id=7");
+    transfer_data();
+    cath[0]^=1;
+    finish_hvps();
+    cmd("hvps 7 config","OK id=7 result=failed frames=0 dac_known=1 cathode_known=0 error=HVPS_CATHODE_CHANGED");
+    assert(!started && cath_writes==3);
+    puts("PASS: production manual cathode and mixed jobs, interrupt and AXI guards");
+}
+#endif
+
+#endif
+
+#if ARAGATZ_HVPS_LAB
 static void check_spi(const char *fault) {
     const char *test="diag hvps spi";
     uint32_t original[8];
@@ -1130,7 +1227,7 @@ static void check_watchdog(void)
         assert(wd_writes==(skipped ? 0U : 5U) && !wd_key);
         transfer_data();
         tx[queued]=0;
-        assert(closed && strstr((char*)tx,"firmware=control-3.13-wdt "));
+        assert(closed && strstr((char*)tx,"firmware=control-3.14-wdt "));
         assert(strstr((char*)tx,expect));
         assert(strstr((char*)tx," wdt_timeout_s=60 reboot_status=0x00480000"));
         if (!strcmp(expect,"boot_wdt=confirmed"))
@@ -1491,6 +1588,7 @@ static void check_diagnostic_mode(void) {
     cmd("diag hvps gpio","ERR PL_UNAVAILABLE");
     cmd("diag hp0 1","ERR PL_UNAVAILABLE");
     cmd("hvps all configure dac 0","ERR PL_UNAVAILABLE");
+    cmd("hvps all configure cathode 3","ERR PL_UNAVAILABLE");
     for (int i=0; i<10; ++i) transfer_data();
     check_reboot();
     assert(pl_accesses==accesses);
@@ -1532,9 +1630,7 @@ static int check_init(void)
         assert(!started && !hv_reads && !hv_writes && strstr(out," hvps_init=skipped "));
         return 0;
     }
-#if ARAGATZ_HVPS_LAB
     assert(!cath_writes);
-#endif
     const char *expected="hvps_init=ok hvps_init_frames=39 hvps_init_error=none";
     unsigned count=39;
     if (missing_exp) {
@@ -1581,8 +1677,10 @@ static int check_init(void)
 #if !ARAGATZ_HVPS_LAB
         if (strstr(expected,"hvps_init=failed")) {
             cmd("hvps all configure dac 0","ERR HVPS_INIT_REQUIRED");
+            cmd("hvps all configure cathode 3","ERR HVPS_INIT_REQUIRED");
+            cmd("hvps all configure cathode 3 dac 0","ERR HVPS_INIT_REQUIRED");
             assert(!hvps_busy());
-            cmd("hvps 9 config","OK id=0 result=idle frames=0 dac_known=0 error=none ec9_dac=unknown");
+            cmd("hvps 9 config","OK id=0 result=idle frames=0 dac_known=0 cathode_known=0 error=none ec9_dac=unknown");
         }
         cached_status("hvps all status",out);
         assert(strstr(out,"valid=0 sample_id=0 age_ms=unknown") && strstr(out," ec7=unknown"));
@@ -1647,6 +1745,8 @@ int main(void){
     if (!control_ready()) { check_diagnostic_mode(); return 0; }
 #if AR_HAVE_HVPS
 #if !ARAGATZ_HVPS_LAB
+    if (!strcmp(scenario(),"cathode")) { check_cathode_start(); return 0; }
+    if (!strcmp(scenario(),"manual")) { check_manual_job(); return 0; }
     if (!strncmp(scenario(),"dac_",4)) { check_dac_job(); return 0; }
     if (!strcmp(scenario(),"ec_status")) { check_ec_status(); return 0; }
 #endif
@@ -1689,7 +1789,7 @@ int main(void){
         " fpga0_clk=0x00100500 throttle=0 fpga_rst=0x00000000 lvl_shftr=0xf");
     check_hvps();
 #if ARAGATZ_HVPS_LAB
-    cmd("info","OK board=1 protocol=2 firmware=control-3.13-lab channels=1");
+    cmd("info","OK board=1 protocol=2 firmware=control-3.14-lab channels=1");
     if (!strcmp(scenario(),"cathode")) check_cathode_start();
     else check_spi(scenario());
     return 0;

@@ -232,13 +232,10 @@ static const char *dispatch(unsigned n,char **a,char *out)
                                  c->capacity,i+1,rd(c,CAP_ERRORS)|c->fault);
         }
         if (devices) APPEND(" capture_ops=config,configure,start,stop,trigger,status,stats,clear-errors,clear-stats gen_ops=config,configure,start,stop,pause,resume,status,stats,clear-stats");
-#if ARAGATZ_HVPS_LAB
-        if (devices) APPEND(" hvps_diag=read,axi,spi,expanders,snapshot,gpio hvps_ops=status,config,configure hvps_fields=dac,cathode");
-#elif AR_HAVE_HVPS
-        if (devices) APPEND(" hvps_diag=read,axi,expanders,snapshot,gpio hvps_ops=status,config,configure hvps_fields=dac");
-#endif
 #if AR_HAVE_HVPS
-        if (devices) APPEND(" hvps_ec_mask=0x%03x",(unsigned)ARAGATZ_HVPS_EC_MASK);
+        if (devices) APPEND(" hvps_diag=read,axi,%sexpanders,snapshot,gpio"
+                            " hvps_ops=status,config,configure hvps_fields=dac,cathode hvps_ec_mask=0x%03x",
+                            ARAGATZ_HVPS_LAB ? "spi," : "", (unsigned)ARAGATZ_HVPS_EC_MASK);
 #endif
         return NULL;
     }

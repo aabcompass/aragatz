@@ -1,4 +1,4 @@
-/* DAC jobs share one nine-code image. Manual cathode output is lab-only. */
+/* DAC and manual cathode jobs each need an independent nine-code image. */
 #include "control.h"
 #if AR_HAVE_HVPS
 #include <stdio.h>
@@ -40,12 +40,7 @@ static unsigned hvps_select_ec(const char *selector, unsigned *ec, unsigned *sel
 }
 
 enum { DAC = 1U, CATHODE = 2U, ALL_ECS = (1U<<HVPS_ECS)-1U };
-enum phase {
-    IDLE, SEND_DAC,
-#if ARAGATZ_HVPS_LAB
-    WRITE_CATHODE, CHECK_CATHODE,
-#endif
-};
+enum phase { IDLE, SEND_DAC, WRITE_CATHODE, CHECK_CATHODE };
 
 struct image {
     uint16_t dac[HVPS_ECS];
@@ -77,16 +72,10 @@ static void snapshot(int config, const unsigned *ec, unsigned count, char *out)
 {
     const struct result *r = &job.result;
     unsigned dac_known = !!(valid & DAC);
-#if ARAGATZ_HVPS_LAB
     unsigned cathode_known = !!(valid & CATHODE);
     snprintf(out, RESPONSE_SIZE, "OK id=%u result=%s frames=%u dac_known=%u cathode_known=%u error=%s",
              r->id, r->state ? r->state : "idle", job.frames, dac_known, cathode_known,
              r->error ? r->error : "none");
-#else
-    snprintf(out, RESPONSE_SIZE, "OK id=%u result=%s frames=%u dac_known=%u error=%s",
-             r->id, r->state ? r->state : "idle", job.frames, dac_known,
-             r->error ? r->error : "none");
-#endif
     for (unsigned i=0; i<count; ++i) {
         unsigned num = ec[i], k = num-1;
         size_t used = strlen(out);
@@ -107,7 +96,6 @@ static void snapshot(int config, const unsigned *ec, unsigned count, char *out)
         }
 #endif
     }
-#if ARAGATZ_HVPS_LAB
     if (config) for (unsigned i=0; i<count; ++i) {
         unsigned num = ec[i], shift = 2U*(num-1);
         size_t used = strlen(out);
@@ -117,7 +105,6 @@ static void snapshot(int config, const unsigned *ec, unsigned count, char *out)
         else
             snprintf(out+used, RESPONSE_SIZE-used, " ec%u_cathode=unknown", num);
     }
-#endif
 }
 
 static void record(const char *state, const char *error)
@@ -136,7 +123,6 @@ static const char *prepare(struct image *next, unsigned *fields, const unsigned 
     for (unsigned f=0; f<n; f+=2) {
         int dac = !strcmp(args[f], "dac");
         if (!dac && strcmp(args[f], "cathode")) return "SYNTAX";
-        if (!dac && !ARAGATZ_HVPS_LAB) return "HVPS_LAB_ONLY";
         unsigned field = dac ? DAC : CATHODE;
         if (*fields & field) return "SYNTAX";
         *fields |= field;
@@ -187,7 +173,6 @@ const char *hvps_command(unsigned n, char **args, char *out)
     }
     error = hvps_job_ready();
     if (error) return error;
-#if ARAGATZ_HVPS_LAB
     if (fields & CATHODE) {
         error = hvps_cathode_ready(mask == ALL_ECS ? NULL : &saved.cathode);
         if (error) {
@@ -197,9 +182,6 @@ const char *hvps_command(unsigned n, char **args, char *out)
     }
 
     job.phase = fields & DAC ? SEND_DAC : WRITE_CATHODE;
-#else
-    job.phase = SEND_DAC;
-#endif
     job.next = next;
     if (!++job.result.id) ++job.result.id;
     job.mask = mask;
@@ -225,7 +207,6 @@ void hvps_service(void)
         if (++job.frames < 3) return;
         memcpy(saved.dac, job.next.dac, sizeof saved.dac);
         valid |= DAC;
-#if ARAGATZ_HVPS_LAB
         if (job.fields & CATHODE) {
             job.phase = WRITE_CATHODE;
             return;
@@ -241,11 +222,11 @@ void hvps_service(void)
         /* Leave four nominal 2.5 us GTUs before rechecking the AXI image.
          * This spacing is not an acknowledgement from the serial output. */
         if (now_ticks()-job.written_at < (COUNTS_PER_SECOND+99999ULL)/100000ULL) return;
-        error = hvps_cathode_ready(&job.next.cathode);
+        error = hvps_job_ready();
+        if (!error) error = hvps_cathode_ready(&job.next.cathode);
         if (error) break;
         saved.cathode = job.next.cathode;
         valid |= CATHODE;
-#endif
         break;
     }
     record(error ? "failed" : (job.fields & CATHODE) ? "written" : "sent", error);

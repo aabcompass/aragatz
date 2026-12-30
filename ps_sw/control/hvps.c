@@ -415,8 +415,9 @@ const char *diag_hvps_gpio(char *out)
     return error;
 }
 
-/* Check at admission and again before each frame. The lab fixture has
- * neither the expanders nor a driven interrupt line. Never read GPIO here. */
+/* Recheck before each DAC frame and the cathode write, even in a mixed
+ * job. The disconnected lab has no expanders or driven interrupt line.
+ * Never read GPIO here: that could acknowledge an interrupt. */
 const char *hvps_job_ready(void)
 {
 #if !ARAGATZ_HVPS_LAB
@@ -444,7 +445,6 @@ const char *hvps_dac_frame(unsigned row, const uint16_t dac[HVPS_ECS])
     return spi_end(&s, error);
 }
 
-#if ARAGATZ_HVPS_LAB
 /* Manual profile from hv_cath at 200 MHz. HV_v2 has no AXI done bit.
  * The divider runs continuously after the first explicit full load. */
 enum { MANUAL_WIDTH = 3, MANUAL_DIVIDER = 9 };
@@ -474,7 +474,7 @@ static int cathode_set(unsigned offset, uint32_t mask, uint32_t value)
 const char *hvps_cathode_write(uint32_t word, const uint32_t *previous)
 {
     if (word & ~CATH_MASK) return "RANGE";
-    const char *error = hvps_spi_ready();
+    const char *error = hvps_job_ready();
     if (!error) error = hvps_cathode_ready(previous);
     if (error) return error;
     int stopped = !(Xil_In32(CATH_BASE + CATH_DIVIDER) & 0xffffU);
@@ -491,7 +491,6 @@ const char *hvps_cathode_write(uint32_t word, const uint32_t *previous)
         return "HVPS_CATHODE_DIVIDER";
     return NULL;
 }
-#endif
 
 /* slv_reg15 and slv_reg31 are independent, unused 32-bit storage in
  * hvps_ctrl 5b5b3e8. Re-audit both offsets before changing that revision. */

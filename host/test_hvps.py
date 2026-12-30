@@ -183,6 +183,24 @@ class HvpsTest(unittest.TestCase):
         self.assertNotEqual(code, 0)
         self.assertIn("HVPS_NEED_ALL_DAC", err)
 
+    def test_manual_cathode_job(self):
+        args = ["configure", "--ec", "all", "--cathode", "3"]
+        wire = b"hvps all configure cathode 3\n"
+        code, out, err = self.exchange(args, wire, b"OK accepted=1 id=1\n", ("hvps",))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out), {"accepted": "1", "id": "1"})
+        reply = (b"OK id=1 result=written frames=0 dac_known=0 cathode_known=1 error=none "
+                 b"ec9_dac=unknown ec7_dac=unknown ec9_cathode=3 ec7_cathode=3\n")
+        code, out, err = self.exchange(["config", "--ec", "9,7"], b"hvps 9,7 config\n", reply, ("hvps",))
+        self.assertEqual(code, 0, err)
+        config = json.loads(out)
+        self.assertEqual((config["result"], config["frames"], config["ec7_cathode"]), ("written", "0", "3"))
+        for error in ("HVPS_INIT_REQUIRED", "HVPS_INTR_ACTIVE", "HVPS_ADCV_ACTIVE", "HVPS_CATHODE_TIMING"):
+            code, out, err = self.exchange(args, wire, f"ERR {error}\n".encode(), ("hvps",))
+            self.assertNotEqual(code, 0)
+            self.assertFalse(out)
+            self.assertIn(error, err)
+
     def test_dac_rejected_by_controller(self):
         for error in ("HVPS_INIT_REQUIRED", "HVPS_INTR_ACTIVE", "BUSY", "HVPS_SPI_LOCKED"):
             code, out, err = self.exchange(["configure", "--ec", "all", "--dac", "0"],

@@ -18,14 +18,14 @@
 #if !AR_HAVE_HVPS
 #error "HVPS lab diagnostics require an XSA and BSP with both HVPS windows"
 #endif
-#define CONTROL_VERSION "3.13-lab"
+#define CONTROL_VERSION "3.14-lab"
 #elif ARAGATZ_BOOT_WDT
-#define CONTROL_VERSION "3.13-wdt"
+#define CONTROL_VERSION "3.14-wdt"
 void boot_wdt_start(void);
 void boot_wdt_confirm(void);
 void boot_wdt_info(char *out);
 #else
-#define CONTROL_VERSION "3.13"
+#define CONTROL_VERSION "3.14"
 #endif
 
 /* Physical wiring for GPIO diagnostics and status. Bit 0 is EC1. */
@@ -121,10 +121,10 @@ int hvps_busy(void);
 void hvps_service(void);
 const char *hvps_job_ready(void);
 const char *hvps_dac_frame(unsigned row, const uint16_t dac[HVPS_ECS]);
-#if ARAGATZ_HVPS_LAB
-const char *diag_hvps_spi(char *out);
 const char *hvps_cathode_ready(const uint32_t *previous);
 const char *hvps_cathode_write(uint32_t word, const uint32_t *previous);
+#if ARAGATZ_HVPS_LAB
+const char *diag_hvps_spi(char *out);
 #else
 const char *hvps_gpio_status(const unsigned *ec, unsigned count, char *out);
 #endif
