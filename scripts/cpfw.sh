@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Copy and verify Control BIT and ELF over SSH. --check skips the upload.
+# Back up the current TFTP pair on the server before overwriting it.
+# --check only compares the published files against the local build.
 set -euo pipefail
 
 check_only=0
@@ -67,14 +68,72 @@ via=()
 if [[ -n $jump ]]; then
     via=(-J "$jump")
 fi
+# Use the same destination and optional jump host for every SSH operation.
+server="$login@$ip"
+run_on_tftp_server() {
+    ssh -nT -p "$port" "${via[@]}" -- "$server" "$1"
+}
+
 if (( ! check_only )); then
-    scp -p -P "$port" "${via[@]}" -- "$tmp/design_1_wrapper.bit" "$tmp/lwip_proj.elf" "$login@$ip:/tftpboot/"
+    # Keep copies outside the TFTP tree. A fresh server has nothing to
+    # preserve. Never silently replace a lone, empty or non-regular file.
+    if ! backup_report=$(run_on_tftp_server '
+        set -eu
+        umask 077
+        cd /tftpboot
+        bit=design_1_wrapper.bit
+        elf=lwip_proj.elf
+        if [ ! -e "$bit" ] && [ ! -L "$bit" ] && [ ! -e "$elf" ] && [ ! -L "$elf" ]; then
+            echo "FIRST UPLOAD"
+            exit 0
+        fi
+        for file in "$bit" "$elf"; do
+            if [ -L "$file" ] || [ ! -f "$file" ] || [ ! -s "$file" ] || [ ! -r "$file" ]; then
+                echo "Cannot back up $file. Check the existing TFTP pair." >&2
+                exit 1
+            fi
+        done
+
+        tftp=$(pwd -P)
+        root="${HOME:?}/aragatz-backups"
+        mkdir -p -- "$root"
+        root=$(cd "$root" && pwd -P)
+        case "$root/" in
+            "$tftp/"*) echo "Backup directory is inside the TFTP tree." >&2; exit 1 ;;
+        esac
+        # The label is optional. Old firmware can lack a Control version.
+        label=$(LC_ALL=C grep -aom1 -E "firmware=control-[0-9]{1,3}[.][0-9]{1,3}(-wdt|-lab)?" "$elf" | head -n 1) || label=
+        label=${label#firmware=}
+        stamp=$(date -u +%Y%m%dT%H%M%SZ)
+        backup=$(mktemp -d -- "$root/$stamp-${label:-unknown}.XXXXXX")
+        sha256sum -- "$bit" "$elf" > "$backup/SHA256SUMS.partial"
+        cp -p -- "$bit" "$elf" "$backup/"
+        (cd "$backup" && sha256sum -c SHA256SUMS.partial >/dev/null)
+        # Reject changes to the source during the copy. Publish the
+        # manifest only after checking both the copy and the originals.
+        sha256sum -c "$backup/SHA256SUMS.partial" >/dev/null
+        mv -- "$backup/SHA256SUMS.partial" "$backup/SHA256SUMS"
+        printf "BACKUP OK %s\n" "$backup"
+    '); then
+        echo "TFTP backup failed. Upload cancelled." >&2
+        exit 1
+    fi
+    case "$backup_report" in
+        "BACKUP OK /"*) printf "%s\n" "$backup_report" ;;
+        "FIRST UPLOAD") echo "First upload: no existing BIT or ELF to back up." ;;
+        *) echo "No backup confirmation. Upload cancelled." >&2; exit 1 ;;
+    esac
+    scp -p -P "$port" "${via[@]}" -- "$tmp/design_1_wrapper.bit" "$tmp/lwip_proj.elf" "$server:/tftpboot/" || {
+        rc=$?
+        echo "Upload interrupted. Check both TFTP files before rebooting." >&2
+        exit "$rc"
+    }
 fi
 
 # Only read the published files. Compare both named hashes locally so
 # even a successful SSH exit with missing output cannot pass verification.
 printf 'Checking /tftpboot against build/%s (SHA-256)\n' "$mode"
-if ! remote_sums=$(ssh -nT -p "$port" "${via[@]}" -- "$login@$ip" '
+if ! remote_sums=$(run_on_tftp_server '
     cd /tftpboot || exit 1
     for file in design_1_wrapper.bit lwip_proj.elf; do
         perm=$(stat -c %a -- "$file") || exit 1
