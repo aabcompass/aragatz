@@ -299,15 +299,22 @@ control-2.1 or later.""")
 
 
 def hvps_commands(groups):
-    group = command(groups, "hvps", "Inspect lab HVPS jobs and set DAC or manual cathode codes.",
-                    "Lab board only. Disconnect the HV module. No power control or voltage readback.")
+    group = command(groups, "hvps", "Inspect HVPS pin status or lab jobs.",
+                    "Control 3.11 and 3.11-wdt read saved pin levels. Only lab firmware "
+                    "supports config and configure. Disconnect the HV module for lab jobs.")
     ops = subcommands(group)
     for name, summary in (
-        ("status", "Read the last job and per-EC results from PS memory."),
+        ("status", "Read saved EC pin levels and age, or lab job results."),
         ("config", "Read the DAC and manual cathode images from PS memory."),
         ("configure", "Write DAC or cathode codes. Physically disconnect the HV module first."),
     ):
-        parser = command(ops, name, summary)
+        details = None
+        if name == "status":
+            details = ("Control 3.11 and 3.11-wdt read PS memory without SPI. Check valid and "
+                       "age_ms. Only a successful 'diag hvps --gpio' refreshes the data. "
+                       "See 'diag hvps --help' before reading GPIO. The codes describe pin "
+                       "levels only. Lab firmware reports job results instead.")
+        parser = command(ops, name, summary, details)
         parser.allow_abbrev = False
         parser.add_argument("--ec", action="append", required=True, metavar="EC",
                             help="all or a comma-separated list of distinct EC numbers (1..9).")
@@ -417,7 +424,7 @@ Use --axi and --spi only on the bench with the HV module disconnected.""")
     test.add_argument("--snapshot", action="store_true",
                       help="Control 3.9. Read nine MCP23S08 registers per address (27 SPI reads).")
     test.add_argument("--gpio", action="store_true",
-                      help="Control 3.10. Read three GPIO bytes and show connected HVON/HVOK pin directions and levels.")
+                      help="Read GPIO on Control 3.10+. Also refreshes status on 3.11 and 3.11-wdt.")
     hp0 = command(tests, "hp0", "Test DDR bank boundaries and address aliasing through HP0.", """\
 This test writes 19 patterns through Capture into the two halves of d1's pool.
 Stop the generator and all Capture channels and drain all banks first.

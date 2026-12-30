@@ -73,6 +73,8 @@ class ModelTest(unittest.TestCase):
                               "wdt_arm_error", "wdt_stop_error", "wdt_other", "wdt_repeat", "wdt_gpio"])
             if mask is not None:
                 cases = ["gpio"]
+            if channels == 1 and not lab:
+                cases.append("ec_status")
             for case in cases:
                 with self.subTest(case=case):
                     subprocess.run([str(exe)], env=dict(os.environ, AR_MODEL_CASE=case),

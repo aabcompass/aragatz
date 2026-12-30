@@ -2,6 +2,7 @@
  * explicit reads of a fixed set of MCP23S08 registers. */
 #include "control.h"
 #include <stdio.h>
+#include <string.h>
 
 #if AR_HAVE_HVPS
 #define CATH_BASE XPAR_AXI_CATHODE_CTRL_BD_0_BASEADDR
@@ -205,17 +206,22 @@ static const char *gpio_check(const struct spi_session *s, unsigned chip,
     return pending ? "HVPS_GPIO_PENDING" : NULL;
 }
 
+static unsigned pin_levels(const struct gpio_sample *sample)
+{
+    /* Undo IPOL only on inputs. Output readback already reflects the pin. */
+    return sample->gpio ^ (sample->ipol & sample->iodir);
+}
+
 static const char *pin_level(const struct gpio_sample *sample, unsigned bit)
 {
     unsigned mask = 1U << bit;
-    /* Undo input inversion only for inputs. Keep output readback distinct. */
-    if (sample->iodir & mask) return ((sample->gpio ^ sample->ipol) & mask) ? "in1" : "in0";
-    return (sample->gpio & mask) ? "out1" : "out0";
+    unsigned high = pin_levels(sample) & mask;
+    if (sample->iodir & mask) return high ? "in1" : "in0";
+    return high ? "out1" : "out0";
 }
 
-const char *diag_hvps_gpio(char *out)
+static const char *read_gpio(struct gpio_sample samples[EXP_CHIPS])
 {
-    struct gpio_sample samples[EXP_CHIPS];
     struct spi_session s;
     const char *error = spi_begin(&s);
     if (error) return error;
@@ -234,9 +240,71 @@ const char *diag_hvps_gpio(char *out)
         if (error) return spi_end(&s, error);
     }
     if (!(Xil_In32(HK_BASE + HK_INTR_LEVEL) & 1U)) error = "HVPS_INTR_ACTIVE";
-    error = spi_end(&s, error);
-    if (error) return error;
+    return spi_end(&s, error);
+}
 
+#if !ARAGATZ_HVPS_LAB
+/* The two-bit code is a digital observation, not a voltage measurement. */
+static const char *format_ec_status(char *out, const struct gpio_sample *samples,
+                                    const unsigned *ec, unsigned count)
+{
+    static const char *const labels[] = {"off", "on_not_ok", "unexpected", "on_ok"};
+    size_t used = strlen(out);
+    for (unsigned i=0; i<count; ++i) {
+        unsigned id = ec[i], k = id-1U, shift = 2U*(k%3U);
+        int n;
+        if (!(ARAGATZ_HVPS_EC_MASK & (1U<<k))) {
+            n = snprintf(out+used, RESPONSE_SIZE-used, " ec%u=not_connected", id);
+        } else if (!samples) {
+            n = snprintf(out+used, RESPONSE_SIZE-used, " ec%u=unknown", id);
+        } else {
+            const struct gpio_sample *v = &samples[k/3U];
+            unsigned code = (pin_levels(v)>>shift) & 3U;
+            n = snprintf(out+used, RESPONSE_SIZE-used,
+                         " ec%u=%s ec%u_code=%u ec%u_hvon_pin=%s ec%u_hvok_pin=%s",
+                         id, labels[code], id, code, id, pin_level(v,shift),
+                         id, pin_level(v,shift+1U));
+        }
+        if (n < 0 || (size_t)n >= RESPONSE_SIZE-used) return "RESPONSE_SIZE";
+        used += (size_t)n;
+    }
+    return NULL;
+}
+
+/* A GPIO read acknowledges expander interrupts. Only the explicit, guarded
+ * diagnostic acquires a sample. TCP callbacks run serially in the PS loop. */
+static struct {
+    struct gpio_sample samples[EXP_CHIPS];
+    unsigned sequence;
+    XTime acquired;
+    const char *error;
+} gpio_cache;
+
+const char *hvps_status(const char *selector, char *out)
+{
+    unsigned ec[HVPS_ECS];
+    unsigned count = hvps_select_ec(selector, ec, NULL);
+    if (!count) return "HVPS_EC";
+    unsigned valid = gpio_cache.sequence && !gpio_cache.error;
+    char age[24] = "unknown";
+    if (valid) {
+        XTime elapsed = now_ticks() - gpio_cache.acquired;
+        XTime hz = COUNTS_PER_SECOND;
+        /* Split before multiplying so long uptimes do not wrap at 400 MHz. */
+        unsigned long long ms = (elapsed/hz)*1000ULL + (elapsed%hz)*1000ULL/hz;
+        snprintf(age, sizeof age, "%llu", ms);
+    }
+    int n = snprintf(out, RESPONSE_SIZE,
+                     "OK source=gpio_cache valid=%u sample_id=%u age_ms=%s error=%s hvps_ec_mask=0x%03x",
+                     valid, gpio_cache.sequence, age, gpio_cache.error ? gpio_cache.error : "none",
+                     (unsigned)ARAGATZ_HVPS_EC_MASK);
+    if (n < 0 || (size_t)n >= RESPONSE_SIZE) return "RESPONSE_SIZE";
+    return format_ec_status(out, valid ? gpio_cache.samples : NULL, ec, count);
+}
+#endif
+
+static const char *format_gpio(const struct gpio_sample *samples, char *out)
+{
     const unsigned connected = ARAGATZ_HVPS_EC_MASK;
     int n = snprintf(out, RESPONSE_SIZE, "OK frames=18 restored=1 hvps_ec_mask=0x%03x", connected);
     if (n < 0 || (size_t)n >= RESPONSE_SIZE) return "RESPONSE_SIZE";
@@ -262,6 +330,23 @@ const char *diag_hvps_gpio(char *out)
         used += (size_t)n;
     }
     return NULL;
+}
+
+const char *diag_hvps_gpio(char *out)
+{
+    struct gpio_sample samples[EXP_CHIPS];
+    const char *error = read_gpio(samples);
+    if (!error) error = format_gpio(samples, out);
+#if !ARAGATZ_HVPS_LAB
+    /* Never present partial data or an older successful read after failure. */
+    gpio_cache.error = error;
+    if (!error) {
+        memcpy(gpio_cache.samples, samples, sizeof samples);
+        gpio_cache.acquired = now_ticks();
+        if (!++gpio_cache.sequence) ++gpio_cache.sequence;
+    }
+#endif
+    return error;
 }
 
 #if ARAGATZ_HVPS_LAB

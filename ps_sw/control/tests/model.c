@@ -79,7 +79,7 @@ static uint32_t hk[8] = {0, 0, 0xfffffffeU, 0, 0x1234, 0, 0x56, 0x78};
 static unsigned started, remaining, skip_frame, stuck_frame, bad_setup, bad_restore;
 static uint32_t frames[27][4];
 static unsigned gpio_model, intr_after;
-static uint8_t mcp[3][10];
+static uint8_t mcp[3][11];
 #if ARAGATZ_HVPS_LAB
 static unsigned cath_writes, cath_offset[8], cath_fail;
 static uint32_t cath_value[8];
@@ -94,7 +94,7 @@ static uint32_t spi_read(unsigned offset) {
         if (gpio_model) {
             unsigned opcode=hk[4]>>16, addr=(hk[4]>>8)&255;
             assert((opcode==0x41 || opcode==0x43 || opcode==0x45) && (hk[4]&255)==255);
-            assert(addr<10 && addr!=8);
+            assert(addr<=10 && addr!=8);
             return 0xffffff00U | mcp[(opcode-0x41)/2][addr];
         }
         return 0xffffffa0U + started;
@@ -357,15 +357,14 @@ static void check_hvps(void) {
     cmd("hvps all on","ERR HVPS_LAB_ONLY");
     cmd("hvps all off","ERR HVPS_LAB_ONLY");
     cmd("hvps all configure dac 0","ERR HVPS_LAB_ONLY");
-    cmd("hvps 1 status","ERR HVPS_LAB_ONLY");
     cmd("hvps all configure cathode 0","ERR HVPS_LAB_ONLY");
 #endif
 #if AR_HAVE_HVPS
 #if ARAGATZ_HVPS_LAB
     assert(strstr(devices," hvps_diag=read,axi,spi,expanders,snapshot,gpio hvps_ops="));
 #else
-    assert(strstr(devices," hvps_diag=read,axi,expanders,snapshot,gpio hvps_ec_mask="));
-    assert(!strstr(devices," hvps_ops="));
+    assert(strstr(devices," hvps_diag=read,axi,expanders,snapshot,gpio hvps_ops=status hvps_ec_mask="));
+    assert(!strstr(devices,"hvps_fields="));
 #endif
     char mask[40];
     snprintf(mask,sizeof mask," hvps_ec_mask=0x%03x",(unsigned)ARAGATZ_HVPS_EC_MASK);
@@ -401,6 +400,7 @@ static void check_hvps(void) {
     puts("PASS: HVPS read masks, scratch test, readback and restore failures");
 #else
     assert(!strstr(devices,"hvps_diag=") && !strstr(devices,"hvps_ec_mask="));
+    cmd("hvps all status","ERR HVPS_UNAVAILABLE");
     cmd("diag hvps","ERR HVPS_UNAVAILABLE");
     cmd("diag hvps axi","ERR HVPS_UNAVAILABLE");
     cmd("diag hvps expanders","ERR HVPS_UNAVAILABLE");
@@ -465,6 +465,83 @@ static void gpio_run(const char *expected, unsigned count) {
         else assert(strstr(out,absent) && !strstr(out,prefix));
     }
 }
+
+#if !ARAGATZ_HVPS_LAB
+/* Every status request, including an invalid one, must leave PL alone. */
+static void cached_status(const char *query, char *out) {
+    char input[80];
+    unsigned before=pl_accesses, frames_before=started;
+    strcpy(input,query);
+    command(input,out);
+    assert(pl_accesses==before && started==frames_before);
+}
+
+static void check_ec_status(void) {
+    char out[RESPONSE_SIZE];
+    const unsigned mask=ARAGATZ_HVPS_EC_MASK;
+    gpio_fixture();
+    cached_status("hvps all status",out);
+    assert(strstr(out,"OK source=gpio_cache valid=0 sample_id=0 age_ms=unknown error=none "));
+    assert(strstr(out," ec7=unknown ec8=unknown ec9=unknown"));
+    assert(strstr(out,mask==0x1ff ? " ec1=unknown " : " ec1=not_connected "));
+    const char *invalid[]={"0","10","7,7","7,","all,9","-1","1,,2","01"};
+    for (unsigned i=0; i<sizeof invalid/sizeof *invalid; ++i) {
+        char query[80];
+        snprintf(query,sizeof query,"hvps %s status",invalid[i]);
+        cached_status(query,out);
+        assert(!strcmp(out,"ERR HVPS_EC"));
+    }
+    cached_status("hvps all status extra",out);
+    assert(!strcmp(out,"ERR SYNTAX"));
+
+    /* Reproduce the mountain board, with random levels on unused ECs. */
+    mcp[0][9]=0xff; mcp[1][9]=0x19; mcp[2][9]=0;
+    cmd("diag hvps gpio","OK frames=18 restored=1");
+    assert(started==18);
+    GREG(GEN_STATUS)=1;
+    mcp[2][9]=0x3f;
+    ticks+=60ULL*COUNTS_PER_SECOND;
+    cached_status("hvps 9,1,7 status",out);
+    assert(strstr(out,"OK source=gpio_cache valid=1 sample_id=1 age_ms=60000 error=none "));
+    const char *nine=strstr(out," ec9=off ec9_code=0 ec9_hvon_pin=out0 ec9_hvok_pin=in0");
+    const char *one=strstr(out,mask==0x1ff ? " ec1=on_ok ec1_code=3 " : " ec1=not_connected ");
+    const char *seven=strstr(out," ec7=off ec7_code=0 ec7_hvon_pin=out0 ec7_hvok_pin=in0");
+    assert(nine && one && seven && nine<one && one<seven && !strstr(out," ec8"));
+    GREG(GEN_STATUS)=0;
+
+    /* GPINTEN on an unused chip must also block the entire GPIO read. */
+    mcp[0][2]=1;
+    gpio_run("ERR HVPS_GPIO_IRQ_ENABLED",4);
+    cached_status("hvps all status",out);
+    assert(strstr(out,"valid=0 sample_id=1 age_ms=unknown error=HVPS_GPIO_IRQ_ENABLED "));
+    assert(strstr(out," ec7=unknown") && !strstr(out,"_code="));
+    mcp[0][2]=0;
+    mcp[2][7]=1;
+    gpio_run("ERR HVPS_GPIO_PENDING",15);
+    cached_status("hvps 7 status",out);
+    assert(strstr(out,"error=HVPS_GPIO_PENDING ") && strstr(out," ec7=unknown"));
+    mcp[2][7]=0;
+
+    /* Both HVON and HVOK can be inputs. IPOL affects inputs only. */
+    mcp[2][0]=0x3f; mcp[2][1]=0x3f; mcp[2][9]=0x18;
+    mcp[1][1]=0xff; mcp[1][9]=0x2a;
+    started=0;
+    cmd("diag hvps gpio","OK frames=18 restored=1");
+    cached_status("hvps all status",out);
+    assert(strstr(out,"valid=1 sample_id=2 age_ms=0 error=none "));
+    assert(strstr(out," ec7=on_ok ec7_code=3 ec7_hvon_pin=in1 ec7_hvok_pin=in1"
+                      " ec8=on_not_ok ec8_code=1 ec8_hvon_pin=in1 ec8_hvok_pin=in0"
+                      " ec9=unexpected ec9_code=2 ec9_hvon_pin=in0 ec9_hvok_pin=in1"));
+    if (mask==0x1ff) assert(strstr(out," ec4=off ec4_code=0 ec4_hvon_pin=out0 ec4_hvok_pin=in0"));
+    else assert(strstr(out," ec1=not_connected ec2=not_connected ec3=not_connected"
+                          " ec4=not_connected ec5=not_connected ec6=not_connected "));
+    started=0;
+    cmd("diag hvps snapshot","OK frames=27 restored=1");
+    cached_status("hvps 8 status",out);
+    assert(strstr(out,"sample_id=2 ") && strstr(out," ec8=on_not_ok ") && !strstr(out," ec7"));
+    puts("PASS: cached HVPS status, EC order, age, errors, wiring, pin direction and codes");
+}
+#endif
 
 static void check_gpio(void) {
     gpio_fixture();
@@ -924,7 +1001,7 @@ static void check_watchdog(void)
         assert(wd_writes==(skipped ? 0U : 5U) && !wd_key);
         transfer_data();
         tx[queued]=0;
-        assert(closed && strstr((char*)tx,"firmware=control-3.10-wdt "));
+        assert(closed && strstr((char*)tx,"firmware=control-3.11-wdt "));
         assert(strstr((char*)tx,expect));
         assert(strstr((char*)tx," wdt_timeout_s=60 reboot_status=0x00480000"));
         if (!strcmp(expect,"boot_wdt=confirmed"))
@@ -1278,6 +1355,7 @@ static void check_diagnostic_mode(void) {
     cmd("capture 1 status","ERR PL_UNAVAILABLE");
     cmd("gen start","ERR PL_UNAVAILABLE");
     cmd("reg read d1 VERSION","ERR PL_UNAVAILABLE");
+    cmd("hvps all status","ERR PL_UNAVAILABLE");
     cmd("diag hvps","ERR PL_UNAVAILABLE");
     cmd("diag hvps expanders","ERR PL_UNAVAILABLE");
     cmd("diag hvps snapshot","ERR PL_UNAVAILABLE");
@@ -1327,6 +1405,9 @@ int main(void){
     if (!strcmp(scenario(),"reboot")) { assert(control_ready()); check_reboot(); return 0; }
     if (!control_ready()) { check_diagnostic_mode(); return 0; }
 #if AR_HAVE_HVPS
+#if !ARAGATZ_HVPS_LAB
+    if (!strcmp(scenario(),"ec_status")) { check_ec_status(); return 0; }
+#endif
     if (!strcmp(scenario(),"gpio")) { check_gpio(); return 0; }
     if (!strcmp(scenario(),"gpio_timeout") || !strcmp(scenario(),"gpio_restore")) {
         gpio_fixture();
@@ -1334,6 +1415,12 @@ int main(void){
         stuck_frame=bad_restore ? 0 : 17;
         cmd("diag hvps gpio",bad_restore ? "ERR HVPS_SPI_RESTORE" : "ERR HVPS_EXP_TIMEOUT");
         assert(started==(bad_restore ? 18U : 17U));
+#if !ARAGATZ_HVPS_LAB
+        char out[RESPONSE_SIZE];
+        cached_status("hvps all status",out);
+        assert(strstr(out," valid=0 ") && strstr(out," ec9=unknown") && !strstr(out,"_code="));
+        assert(strstr(out,bad_restore ? "error=HVPS_SPI_RESTORE " : "error=HVPS_EXP_TIMEOUT "));
+#endif
         unsigned writes=hv_writes;
         cmd("diag hvps gpio","ERR HVPS_SPI_LOCKED");
         cmd("diag hvps snapshot","ERR HVPS_SPI_LOCKED");
@@ -1360,7 +1447,7 @@ int main(void){
         " fpga0_clk=0x00100500 throttle=0 fpga_rst=0x00000000 lvl_shftr=0xf");
     check_hvps();
 #if ARAGATZ_HVPS_LAB
-    cmd("info","OK board=1 protocol=2 firmware=control-3.10-lab channels=1");
+    cmd("info","OK board=1 protocol=2 firmware=control-3.11-lab channels=1");
     if (!strcmp(scenario(),"cathode")) check_cathode_start();
     else check_spi(scenario());
     return 0;

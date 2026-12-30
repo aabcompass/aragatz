@@ -1,10 +1,45 @@
-/* Lab-only DAC and manual cathode jobs. The TCP callback and transfer_data run serially.
- * No startup transactions, no power control, no assumptions about MISO. */
+/* Shared EC selection. Only a lab build includes the DAC and cathode jobs. */
 #include "control.h"
-#if ARAGATZ_HVPS_LAB
+#if AR_HAVE_HVPS
 #include <stdio.h>
 #include <string.h>
 
+/* Decimal, comma-separated, no empty tokens, no truncation on overflow. */
+static unsigned numbers(const char *s, unsigned limit, unsigned digits, unsigned *out)
+{
+    unsigned count = 0;
+    for (;;) {
+        unsigned value = 0, length = 0;
+        while (*s >= '0' && *s <= '9') {
+            if (++length > digits) return 0;
+            value = value * 10U + (unsigned)(*s++ - '0');
+        }
+        if (!length || value > limit || count == HVPS_ECS) return 0;
+        out[count++] = value;
+        if (!*s) return count;
+        if (*s++ != ',') return 0;
+    }
+}
+
+unsigned hvps_select_ec(const char *selector, unsigned *ec, unsigned *selected)
+{
+    unsigned count, mask = 0;
+    if (!strcmp(selector, "all")) {
+        count = HVPS_ECS;
+        for (unsigned i=0; i<count; ++i) ec[i] = i+1;
+    } else {
+        count = numbers(selector, HVPS_ECS, 1, ec);
+        if (!count) return 0;
+    }
+    for (unsigned i=0; i<count; ++i) {
+        if (!ec[i] || (mask & (1U<<(ec[i]-1)))) return 0;
+        mask |= 1U<<(ec[i]-1);
+    }
+    if (selected) *selected = mask;
+    return count;
+}
+
+#if ARAGATZ_HVPS_LAB
 enum { DAC = 1U, CATHODE = 2U, ALL_ECS = (1U<<HVPS_ECS)-1U };
 enum phase { IDLE, SEND_DAC, WRITE_CATHODE, CHECK_CATHODE };
 
@@ -26,23 +61,6 @@ static struct {
     struct image next;
     XTime written_at;
 } job;
-
-/* Decimal, comma-separated, no empty tokens, no truncation on overflow. */
-static unsigned numbers(const char *s, unsigned limit, unsigned digits, unsigned *out)
-{
-    unsigned count = 0;
-    for (;;) {
-        unsigned value = 0, length = 0;
-        while (*s >= '0' && *s <= '9') {
-            if (++length > digits) return 0;
-            value = value * 10U + (unsigned)(*s++ - '0');
-        }
-        if (!length || value > limit || count == HVPS_ECS) return 0;
-        out[count++] = value;
-        if (!*s) return count;
-        if (*s++ != ',') return 0;
-    }
-}
 
 int hvps_busy(void)
 {
@@ -117,18 +135,9 @@ static const char *prepare(struct image *next, unsigned *fields, const unsigned 
 const char *hvps_command(unsigned n, char **args, char *out)
 {
     if (n < 2) return "SYNTAX";
-    unsigned ec[HVPS_ECS], count, mask = 0;
-    if (!strcmp(args[0], "all")) {
-        count = HVPS_ECS;
-        for (unsigned i=0; i<count; ++i) ec[i] = i+1;
-    } else {
-        count = numbers(args[0], HVPS_ECS, 1, ec);
-        if (!count) return "HVPS_EC";
-    }
-    for (unsigned i=0; i<count; ++i) {
-        if (!ec[i] || (mask & (1U<<(ec[i]-1)))) return "HVPS_EC";
-        mask |= 1U<<(ec[i]-1);
-    }
+    unsigned ec[HVPS_ECS], mask;
+    unsigned count = hvps_select_ec(args[0], ec, &mask);
+    if (!count) return "HVPS_EC";
     int config = !strcmp(args[1], "config");
     if (config || !strcmp(args[1], "status")) {
         if (n != 2) return "SYNTAX";
@@ -208,4 +217,5 @@ void hvps_service(void)
     record(error ? "failed" : (job.fields & CATHODE) ? "written" : "sent", error);
     job.phase = IDLE;
 }
+#endif
 #endif

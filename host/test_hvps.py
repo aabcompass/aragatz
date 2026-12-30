@@ -120,6 +120,30 @@ class HvpsTest(unittest.TestCase):
             self.assertFalse(out)
             self.assertIn(error, err)
 
+    def test_hvps_status_selection(self):
+        cases = [
+            ("all", "ec1=not_connected ec2=not_connected ec3=not_connected ec4=not_connected "
+                    "ec5=not_connected ec6=not_connected ec7=off ec7_code=0 ec8=on_not_ok ec8_code=1 "
+                    "ec9=on_ok ec9_code=3"),
+            ("9,4,7", "ec9=on_ok ec9_code=3 ec4=not_connected ec7=off ec7_code=0"),
+            ("8", "ec8=unexpected ec8_code=2"),
+        ]
+        for selection, fields in cases:
+            with self.subTest(selection=selection):
+                reply = "hvps_ec_mask=0x1c0 " + fields
+                code, out, err = self.exchange(["status", "--ec", selection],
+                    f"hvps {selection} status\n".encode(), f"OK {reply}\n".encode(), ("hvps",))
+                self.assertEqual(code, 0, err)
+                self.assertEqual(json.loads(out), dict(item.split("=") for item in reply.split()))
+
+    def test_hvps_status_rejects_bad_selection(self):
+        for flags in ("", "--ec 0", "--ec 10", "--ec 7,7", "--ec 7,", "--ec 07",
+                      "--ec 7,,8", "--ec all,9", "--ec 7 --ec 8", "--ec 7 --dac 0"):
+            with self.subTest(flags=flags):
+                result = subprocess.run([sys.executable, str(CLI), "--board", "127.0.0.1",
+                                         "hvps", "status", *flags.split()], capture_output=True, timeout=4)
+                self.assertEqual(result.returncode, 2, result.stderr)
+
     def test_hvps_jobs(self):
         for args, wire, reply, key, value in (
             ("status --ec all", "all status", "id=1 result=sent frames=3", "result", "sent"),
