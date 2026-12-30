@@ -213,6 +213,11 @@ static const char *dispatch(unsigned n,char **a,char *out)
         APPEND(" board=1 protocol=2 firmware=control-" CONTROL_VERSION " channels=%u",(unsigned)channel_count);
         if (!control_ready()) APPEND(" mode=diagnostic");
         append_identity(out);
+#if AR_HAVE_HVPS
+        append_hvps_init(out);
+#else
+        APPEND(" hvps_init=unavailable");
+#endif
         return NULL;
     }
     if (n==2 && IS(a[0],"diag") && IS(a[1],"ps")) { diag_ps(out); return NULL; }

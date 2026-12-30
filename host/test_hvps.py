@@ -34,6 +34,17 @@ class HvpsTest(unittest.TestCase):
             self.assertEqual(code, 0, err)
             self.assertEqual(json.loads(out)["reason"], state.split("=")[-1])
 
+    def test_expander_init_report(self):
+        for report in ("hvps_init=ok hvps_init_frames=39 hvps_init_error=none",
+                       "hvps_init=failed hvps_init_frames=13 hvps_init_error=READBACK "
+                       "hvps_init_exp=1 hvps_init_reg=iodir hvps_init_read=0x00 hvps_init_expected=0x2a"):
+            for words in (("info",), ("diag", "hvps")):
+                with self.subTest(report=report, words=words):
+                    code, out, err = self.exchange([], (" ".join(words)+"\n").encode(),
+                                                  ("OK "+report+"\n").encode(), words)
+                    self.assertEqual(code, 0, err)
+                    self.assertEqual(json.loads(out), dict(item.split("=") for item in report.split()))
+
     def test_default_reads_only(self):
         code, out, err = self.exchange([], b"diag hvps\n", b"OK ready=1 hvon=unknown\n")
         self.assertEqual(code, 0, err)

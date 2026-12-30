@@ -68,6 +68,8 @@ class ModelTest(unittest.TestCase):
                               "net_power", "net_chain", "net_size", "reboot"])
             if channels == 1:
                 cases.extend(["snapshot_timeout", "snapshot_restore", "gpio", "gpio_timeout", "gpio_restore"])
+                cases.extend(["init_cold", "init_mixed", "init_missing", "init_missing3", "init_olat",
+                              "init_stuck", "init_skipped", "init_busy", "init_restore"])
             if wdt:
                 cases.extend(["wdt_early", "wdt_timeout", "wdt_confirm", "wdt_route", "wdt_busy",
                               "wdt_arm_error", "wdt_stop_error", "wdt_other", "wdt_repeat", "wdt_gpio"])

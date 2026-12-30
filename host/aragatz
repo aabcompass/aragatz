@@ -300,7 +300,7 @@ control-2.1 or later.""")
 
 def hvps_commands(groups):
     group = command(groups, "hvps", "Inspect HVPS pin status or lab jobs.",
-                    "Control 3.11 and 3.11-wdt read saved pin levels. Only lab firmware "
+                    "Control 3.12 and 3.12-wdt read saved pin levels. Only lab firmware "
                     "supports config and configure. Disconnect the HV module for lab jobs.")
     ops = subcommands(group)
     for name, summary in (
@@ -310,7 +310,7 @@ def hvps_commands(groups):
     ):
         details = None
         if name == "status":
-            details = ("Control 3.11 and 3.11-wdt read PS memory without SPI. Check valid and "
+            details = ("Control 3.12 and 3.12-wdt read PS memory without SPI. Check valid and "
                        "age_ms. Only a successful 'diag hvps --gpio' refreshes the data. "
                        "See 'diag hvps --help' before reading GPIO. The codes describe pin "
                        "levels only. Lab firmware reports job results instead.")
@@ -382,11 +382,16 @@ Use ./host/aragatz-read -h for data transfer and file rotation.""",
                         "and HP0 diagnostics (default: %(default)s seconds).")
     p.add_argument("--json", action="store_true", help="Print the result as JSON.")
     groups = subcommands(p, "group")
-    command(groups, "info", "Show board ID, firmware, channels, IP, MAC and SD status.")
+    command(groups, "info", "Show board identity, firmware and boot diagnostics.", """\
+On Control 3.12 check hvps_init independently of boot_wdt and PL readiness.
+Startup writes the MCP23S08 expanders once on a compatible board, including
+after a watchdog reset. This query only reports the saved result.
+Without the HV module a readback failure is expected.""")
     command(groups, "reboot", "Request a Zynq system reset from 192.168.7.2.", """\
 Stage the intended BIT and ELF on TFTP first. Ensure HV is off independently.
 Stop Capture and the generator, drain all banks and stop the reader.
 The client confirms once. Verify the next boot in the TFTP log.
+Control 3.12 initializes all three HVPS expanders on each compatible boot.
 On a JTAG-only bench the board can require a new cold load.""")
     command(groups, "devices", "List devices, IP versions and supported operations.")
     command(groups, "status", "Show device status, bank states and errors.")
@@ -407,7 +412,8 @@ Captured before the Vitis echo main. No new register access on this request.
 The FCLK0 value assumes a 100/3 MHz reference. PL readiness covers the
 Capture and generator layout checks, not bitstream identity or DDR tests.""")
     hvps = command(tests, "hvps", "Inspect HVPS registers or read the expanders.", """\
-The default request only reads registers. READY refers to the selected SPI
+The default request reads AXI registers and reports the saved HVPS boot
+result on Control 3.12. READY refers to the selected SPI
 engine, intr_level is active low. HVON and HVOK require external feedback.
 Only --gpio reads GPIO, which can clear an interrupt. The firmware checks
 all three expanders first. No command reads INTCAP or initializes HAEN.
@@ -424,7 +430,7 @@ Use --axi and --spi only on the bench with the HV module disconnected.""")
     test.add_argument("--snapshot", action="store_true",
                       help="Control 3.9. Read nine MCP23S08 registers per address (27 SPI reads).")
     test.add_argument("--gpio", action="store_true",
-                      help="Read GPIO on Control 3.10+. Also refreshes status on 3.11 and 3.11-wdt.")
+                      help="Read GPIO on Control 3.10+. Refreshes saved pin levels on regular and WDT builds since 3.11.")
     hp0 = command(tests, "hp0", "Test DDR bank boundaries and address aliasing through HP0.", """\
 This test writes 19 patterns through Capture into the two halves of d1's pool.
 Stop the generator and all Capture channels and drain all banks first.

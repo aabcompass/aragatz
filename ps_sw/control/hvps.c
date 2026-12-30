@@ -1,5 +1,5 @@
-/* No HVPS startup code or IRQ changes. Production SPI is limited to
- * explicit reads of a fixed set of MCP23S08 registers. */
+/* One fixed MCP23S08 initialization at boot. Production TCP commands
+ * can read expanders but cannot write them or send DAC commands. */
 #include "control.h"
 #include <stdio.h>
 #include <string.h>
@@ -129,7 +129,8 @@ const char *diag_hvps_spi(char *out)
 
 enum {
     EXP_CHIPS = 3, MCP_IODIR = 0x00, MCP_IPOL = 0x01, MCP_GPINTEN = 0x02,
-    MCP_IOCON = 0x05, MCP_INTF = 0x07, MCP_GPIO = 0x09
+    MCP_DEFVAL = 0x03, MCP_INTCON = 0x04, MCP_IOCON = 0x05, MCP_GPPU = 0x06,
+    MCP_INTF = 0x07, MCP_GPIO = 0x09, MCP_OLAT = 0x0a
 };
 
 static const char *exp_read(const struct spi_session *s, unsigned chip,
@@ -142,17 +143,85 @@ static const char *exp_read(const struct spi_session *s, unsigned chip,
     return error;
 }
 
+/* Keep EXP1 IODIR first (the final read of hv_cath expIni), then check
+ * the complete non-clearing snapshot on all addresses. Never read GPIO
+ * or INTCAP here. The first two entries also serve --expanders. */
+static const struct { unsigned addr; const char *name; uint8_t expected; } exp_regs[] = {
+    {MCP_IODIR, "iodir", 0x2a}, {MCP_IOCON, "iocon", 0x3c}, {MCP_IPOL, "ipol", 0},
+    {MCP_GPINTEN, "gpinten", 0}, {MCP_DEFVAL, "defval", 0}, {MCP_INTCON, "intcon", 0},
+    {MCP_GPPU, "gppu", 0}, {MCP_INTF, "intf", 0}, {MCP_OLAT, "olat", 0}
+};
+enum { REG_COUNT = sizeof exp_regs / sizeof exp_regs[0] };
+
+static struct {
+    int attempted;
+    const char *error;
+    unsigned frames, chip, reg;
+    uint8_t actual;
+    int mismatch;
+} boot_exp;
+
+void hvps_boot_init(void)
+{
+    /* hv_cath main calls expIni(), not InitHV(). Disable address decoding
+     * at each possible address, send the common setup via 0x40, then
+     * restore HAEN. Load zero into the latches BEFORE driving HVON low.
+     * This applies to the whole port, including GP6 and GP7. */
+    static const uint32_t writes[] = {
+        0x400534, 0x420534, 0x440534,                 /* IOCON, HAEN=0 */
+        0x400100, 0x400200, 0x400300, 0x400400,     /* IPOL .. INTCON */
+        0x400900, 0x400a00, 0x40002a, 0x400600,     /* GPIO OLAT IODIR GPPU */
+        0x40053c                                     /* IOCON, HAEN=1 */
+    };
+    if (boot_exp.attempted || !control_ready()) return;
+    boot_exp.attempted = 1;
+    struct spi_session s;
+    const char *error = spi_begin(&s);
+    if (error) {
+        boot_exp.error = error;
+        return;
+    }
+    for (unsigned i=0; !error && i<sizeof writes/sizeof writes[0]; ++i) {
+        const uint32_t data[3] = {writes[i], 0, 0};
+        error = spi_frame(&s, 1, data, NULL);
+        if (!error) ++boot_exp.frames;
+    }
+    for (unsigned chip=0; !error && chip<EXP_CHIPS; ++chip) {
+        for (unsigned i=0; !error && i<REG_COUNT; ++i) {
+            uint8_t value;
+            error = exp_read(&s, chip, exp_regs[i].addr, &value);
+            if (error) break;
+            ++boot_exp.frames;
+            if (value != exp_regs[i].expected) {
+                boot_exp.mismatch = 1;
+                boot_exp.chip = chip+1;
+                boot_exp.reg = i;
+                boot_exp.actual = value;
+                error = "READBACK";
+            }
+        }
+    }
+    /* Restore the controller only. Do not retry or undo expander writes. */
+    boot_exp.error = spi_end(&s, error);
+}
+
+void append_hvps_init(char *out)
+{
+    const char *state = !boot_exp.attempted ? "skipped" : boot_exp.error ? "failed" : "ok";
+    size_t n = strlen(out);
+    snprintf(out+n, RESPONSE_SIZE-n, " hvps_init=%s hvps_init_frames=%u hvps_init_error=%s",
+             state, boot_exp.frames, boot_exp.error ? boot_exp.error : "none");
+    if (boot_exp.mismatch) {
+        n = strlen(out);
+        snprintf(out+n, RESPONSE_SIZE-n,
+                 " hvps_init_exp=%u hvps_init_reg=%s hvps_init_read=0x%02x hvps_init_expected=0x%02x",
+                 boot_exp.chip, exp_regs[boot_exp.reg].name, (unsigned)boot_exp.actual,
+                 (unsigned)exp_regs[boot_exp.reg].expected);
+    }
+}
+
 const char *diag_hvps_expanders(int snapshot, char *out)
 {
-    /* The first two entries preserve the Control 3.8 expanders request.
-     * Exclude INTCAP (0x08) and GPIO (0x09), which clear interrupts.
-     * Each address gets its own read frame, independent of IOCON.SEQOP. */
-    static const struct { unsigned addr; const char *name; } regs[] = {
-        {MCP_IODIR, "iodir"}, {MCP_IOCON, "iocon"}, {MCP_IPOL, "ipol"},
-        {MCP_GPINTEN, "gpinten"}, {0x03, "defval"}, {0x04, "intcon"},
-        {0x06, "gppu"}, {MCP_INTF, "intf"}, {0x0a, "olat"}
-    };
-    enum { REG_COUNT = sizeof regs / sizeof regs[0] };
     const unsigned count = snapshot ? REG_COUNT : 2;
     uint8_t value[EXP_CHIPS][REG_COUNT];
     struct spi_session s;
@@ -160,7 +229,7 @@ const char *diag_hvps_expanders(int snapshot, char *out)
     if (error) return error;
     for (unsigned chip=0; chip<EXP_CHIPS; ++chip) {
         for (unsigned i=0; i<count; ++i) {
-            error = exp_read(&s, chip, regs[i].addr, &value[chip][i]);
+            error = exp_read(&s, chip, exp_regs[i].addr, &value[chip][i]);
             if (error) return spi_end(&s, error);
         }
     }
@@ -173,7 +242,7 @@ const char *diag_hvps_expanders(int snapshot, char *out)
     for (unsigned chip=0; chip<EXP_CHIPS; ++chip) {
         for (unsigned i=0; i<count; ++i) {
             n = snprintf(out+used, RESPONSE_SIZE-used, " exp%u_%s=0x%02x",
-                         chip+1, regs[i].name, (unsigned)value[chip][i]);
+                         chip+1, exp_regs[i].name, (unsigned)value[chip][i]);
             if (n < 0 || (size_t)n >= RESPONSE_SIZE-used) return "RESPONSE_SIZE";
             used += (size_t)n;
         }
@@ -468,6 +537,7 @@ const char *diag_hvps(int test_axi, char *out)
              " cathode_word=0x%05x transmit=%u%s",
              (unsigned)CATH_BASE, (unsigned)HK_BASE, ready, exp ? "exp" : "dac",
              intr, adcv, width, divider, word, transmit, test_axi ? " axi=pass restored=1" : "");
+    append_hvps_init(out);
     return NULL;
 }
 #else

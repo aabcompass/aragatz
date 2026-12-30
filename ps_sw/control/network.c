@@ -257,6 +257,11 @@ int start_application(void)
     /* No PL access when the PS handoff is incompatible. Retain the
      * control socket for info and the cached PS snapshot in either case. */
     ready = !ps_startup_error() && layout_init();
+#if AR_HAVE_HVPS
+    /* Match hv_cath's startup path after GEM setup. A missing HV board must
+     * leave Control reachable, including info, WDT confirmation and reboot. */
+    if (ready) hvps_boot_init();
+#endif
     struct tcp_pcb *listener=listen_on(5002,&ctl);
     if(!listener) return -1;
     if (!ready) {

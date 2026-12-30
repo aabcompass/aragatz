@@ -77,13 +77,43 @@ static unsigned hv_reads, hv_writes, fail_write;
  * The two engines take different numbers of simulated microseconds. */
 static uint32_t hk[8] = {0, 0, 0xfffffffeU, 0, 0x1234, 0, 0x56, 0x78};
 static unsigned started, remaining, skip_frame, stuck_frame, bad_setup, bad_restore;
-static uint32_t frames[27][4];
+static uint32_t frames[39][4];
 static unsigned gpio_model, intr_after;
 static uint8_t mcp[3][11];
 #if ARAGATZ_HVPS_LAB
 static unsigned cath_writes, cath_offset[8], cath_fail;
 static uint32_t cath_value[8];
 #endif
+/* Model the shared CS. While HAEN is clear a chip listens at address 0.
+ * A read must have exactly one responder. */
+static unsigned at_boot, missing_exp, wrong_olat;
+static void init_frame(void)
+{
+    static const unsigned legacy[]={
+        0x400534,0x420534,0x440534,0x400100,0x400200,0x400300,0x400400,
+        0x400900,0x400a00,0x40002a,0x400600,0x40053c,0x4100ff
+    };
+    static const unsigned regs[]={0,5,1,2,3,4,6,7,10};
+    unsigned word=hk[4], addr=(word>>8)&255;
+    assert(hk[2]&1);
+    if (started<=13) assert(word==legacy[started-1]);
+    if (started<=12) {
+        for (unsigned chip=0; chip<3; ++chip) {
+            unsigned opcode=(mcp[chip][5]&8) ? 0x40+2*chip : 0x40;
+            if ((word>>16)!=opcode || missing_exp==chip+1) continue;
+            if (!addr) assert(mcp[chip][10]==0 && mcp[chip][2]==0);
+            mcp[chip][addr]=word&255;
+            if (addr==9) mcp[chip][10]=word&255;
+        }
+    } else {
+        unsigned index=started-13;
+        assert(addr==regs[index%9] && (word>>16)==0x41+2*(index/9));
+        assert((word&255)==255 && addr!=8 && addr!=9);
+        for (unsigned chip=0; chip<3; ++chip)
+            assert(chip+1==missing_exp || (mcp[chip][5]&8));
+    }
+}
+
 static uint32_t spi_read(unsigned offset) {
 #if !ARAGATZ_HVPS_LAB
     assert(offset!=24 && offset!=28);
@@ -95,6 +125,8 @@ static uint32_t spi_read(unsigned offset) {
             unsigned opcode=hk[4]>>16, addr=(hk[4]>>8)&255;
             assert((opcode==0x41 || opcode==0x43 || opcode==0x45) && (hk[4]&255)==255);
             assert(addr<=10 && addr!=8);
+            if (at_boot && missing_exp==1+(opcode-0x41)/2) return 0xffffff00U;
+            if (at_boot && wrong_olat && opcode==0x45 && addr==10) return 0xffffff01U;
             return 0xffffff00U | mcp[(opcode-0x41)/2][addr];
         }
         return 0xffffffa0U + started;
@@ -124,6 +156,7 @@ static void spi_write(unsigned offset, uint32_t value) {
     } else if (offset==0) {
         assert(hk[0]==1 && !value);
         ++started;
+        if (at_boot) init_frame();
         if (started!=skip_frame) remaining = (hk[2]&1) ? 8 : 24;
     }
     if (bad_restore && offset==24 && value==0x56) return;
@@ -1001,7 +1034,7 @@ static void check_watchdog(void)
         assert(wd_writes==(skipped ? 0U : 5U) && !wd_key);
         transfer_data();
         tx[queued]=0;
-        assert(closed && strstr((char*)tx,"firmware=control-3.11-wdt "));
+        assert(closed && strstr((char*)tx,"firmware=control-3.12-wdt "));
         assert(strstr((char*)tx,expect));
         assert(strstr((char*)tx," wdt_timeout_s=60 reboot_status=0x00480000"));
         if (!strcmp(expect,"boot_wdt=confirmed"))
@@ -1368,6 +1401,103 @@ static void check_diagnostic_mode(void) {
     printf("PASS: cached PS diagnostic, %s, no further PL access\n",why);
 }
 
+#if AR_HAVE_HVPS
+static void before_boot(void)
+{
+    const char *test=scenario();
+    at_boot=gpio_model=1;
+    for (unsigned chip=0; chip<3; ++chip) {
+        /* Warm boot with retained settings or a fresh power-up. */
+        int fresh=!strcmp(test,"init_cold") || (!strcmp(test,"init_mixed") && chip==1);
+        mcp[chip][0]=0xff;
+        if (!fresh) {
+            mcp[chip][1]=mcp[chip][2]=mcp[chip][3]=mcp[chip][4]=0x3f;
+            mcp[chip][5]=0x3c;
+            mcp[chip][6]=mcp[chip][10]=0xff;
+        }
+    }
+    if (!strcmp(test,"init_missing")) missing_exp=1;
+    if (!strcmp(test,"init_missing3")) missing_exp=3;
+    if (!strcmp(test,"init_olat")) wrong_olat=1;
+    if (!strcmp(test,"init_stuck")) stuck_frame=4;
+    if (!strcmp(test,"init_skipped")) skip_frame=8;
+    if (!strcmp(test,"init_busy")) hk[0]=1;
+    if (!strcmp(test,"init_restore")) bad_restore=1;
+}
+
+static int check_init(void)
+{
+    char input[]="info", out[RESPONSE_SIZE];
+    unsigned reads=hv_reads, writes=hv_writes;
+    command(input,out);
+    hvps_boot_init(); /* idempotent even on failure */
+    assert(hv_reads==reads && hv_writes==writes);
+    if (!control_ready()) {
+        assert(!started && !hv_reads && !hv_writes && strstr(out," hvps_init=skipped "));
+        return 0;
+    }
+#if ARAGATZ_HVPS_LAB
+    assert(!cath_writes);
+#endif
+    const char *expected="hvps_init=ok hvps_init_frames=39 hvps_init_error=none";
+    unsigned count=39;
+    if (missing_exp) {
+        count=missing_exp==1 ? 13 : 31;
+        expected=missing_exp==1 ?
+            "hvps_init=failed hvps_init_frames=13 hvps_init_error=READBACK hvps_init_exp=1" :
+            "hvps_init=failed hvps_init_frames=31 hvps_init_error=READBACK hvps_init_exp=3";
+        assert(strstr(out,"hvps_init_reg=iodir hvps_init_read=0x00 hvps_init_expected=0x2a"));
+    } else if (wrong_olat) {
+        expected="hvps_init=failed hvps_init_frames=39 hvps_init_error=READBACK hvps_init_exp=3";
+        assert(strstr(out,"hvps_init_reg=olat hvps_init_read=0x01 hvps_init_expected=0x00"));
+    } else if (stuck_frame) {
+        count=4;
+        expected="hvps_init=failed hvps_init_frames=3 hvps_init_error=HVPS_EXP_TIMEOUT";
+    } else if (skip_frame) {
+        count=8;
+        expected="hvps_init=failed hvps_init_frames=7 hvps_init_error=HVPS_EXP_UNCONFIRMED";
+    } else if (bad_restore) {
+        expected="hvps_init=failed hvps_init_frames=39 hvps_init_error=HVPS_SPI_RESTORE";
+    } else if (hk[0]) {
+        count=0;
+        expected="hvps_init=failed hvps_init_frames=0 hvps_init_error=HVPS_SPI_BUSY";
+    } else {
+        for (unsigned chip=0; chip<3; ++chip)
+            for (unsigned reg=0; reg<=10; ++reg)
+                assert(mcp[chip][reg]==(reg==0 ? 0x2a : reg==5 ? 0x3c : 0));
+    }
+    assert(started==count && strstr(out,expected));
+    if (!stuck_frame && !bad_restore)
+        assert(hk[2]==0xfffffffeU && hk[4]==0x1234 && hk[6]==0x56 && hk[7]==0x78);
+    if (!strncmp(scenario(),"init_",5)) {
+        struct tcp_pcb peer;
+        open_ctl(&peer,2);
+        feed(&peer,"info\n");
+        transfer_data();
+        tx[queued]=0;
+        assert(closed && strstr((char*)tx,expected));
+#if ARAGATZ_BOOT_WDT
+        assert(strstr((char*)tx,"boot_wdt=confirmed") && !wd_control);
+#endif
+        char diag[]="diag hvps";
+        command(diag,out);
+        assert(strstr(out,expected));
+#if !ARAGATZ_HVPS_LAB
+        cached_status("hvps all status",out);
+        assert(strstr(out,"valid=0 sample_id=0 age_ms=unknown") && strstr(out," ec7=unknown"));
+#endif
+        if (stuck_frame || bad_restore) cmd("diag hvps snapshot","ERR HVPS_SPI_LOCKED");
+        assert(started==count && hv_writes==writes);
+        printf("PASS: %s %s\n",scenario(),expected);
+        return 1;
+    }
+    /* The remaining tests count frames and MMIO per diagnostic. */
+    started=hv_reads=hv_writes=at_boot=gpio_model=0;
+    memset(mcp,0,sizeof mcp);
+    return 0;
+}
+#endif
+
 int main(void){
     assert(slcr_reads==12 && !pl_accesses);
     in_main=1;
@@ -1396,7 +1526,17 @@ int main(void){
     GREG(GEN_VERSION)=ARAGATZ_IP_VERSION;
     for (unsigned i=0; i<channel_count; i++) registers[i][CAP_VERSION/4]=ARAGATZ_IP_VERSION;
     if (!strcmp(scenario(),"layout")) GREG(GEN_VERSION)=0;
+#if AR_HAVE_HVPS
+    before_boot();
+#endif
     assert(!start_application());
+#if AR_HAVE_HVPS
+    if (check_init()) return 0;
+#else
+    char info[]="info", cached[RESPONSE_SIZE];
+    command(info,cached);
+    assert(strstr(cached," hvps_init=unavailable"));
+#endif
     check_identity();
 #if ARAGATZ_BOOT_WDT
     if (!strncmp(scenario(),"wdt_",4)) { check_watchdog(); return 0; }
@@ -1447,7 +1587,7 @@ int main(void){
         " fpga0_clk=0x00100500 throttle=0 fpga_rst=0x00000000 lvl_shftr=0xf");
     check_hvps();
 #if ARAGATZ_HVPS_LAB
-    cmd("info","OK board=1 protocol=2 firmware=control-3.11-lab channels=1");
+    cmd("info","OK board=1 protocol=2 firmware=control-3.12-lab channels=1");
     if (!strcmp(scenario(),"cathode")) check_cathode_start();
     else check_spi(scenario());
     return 0;
