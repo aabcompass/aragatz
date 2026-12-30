@@ -18,14 +18,14 @@
 #if !AR_HAVE_HVPS
 #error "HVPS lab diagnostics require an XSA and BSP with both HVPS windows"
 #endif
-#define CONTROL_VERSION "3.12-lab"
+#define CONTROL_VERSION "3.13-lab"
 #elif ARAGATZ_BOOT_WDT
-#define CONTROL_VERSION "3.12-wdt"
+#define CONTROL_VERSION "3.13-wdt"
 void boot_wdt_start(void);
 void boot_wdt_confirm(void);
 void boot_wdt_info(char *out);
 #else
-#define CONTROL_VERSION "3.12"
+#define CONTROL_VERSION "3.13"
 #endif
 
 /* Physical wiring for GPIO diagnostics and status. Bit 0 is EC1. */
@@ -116,20 +116,18 @@ const char *diag_hvps_gpio(char *out);
 #if AR_HAVE_HVPS
 void hvps_boot_init(void);
 void append_hvps_init(char *out);
-unsigned hvps_select_ec(const char *selector, unsigned *ec, unsigned *selected);
-#endif
-#if AR_HAVE_HVPS && !ARAGATZ_HVPS_LAB
-const char *hvps_status(const char *selector, char *out);
-#endif
-#if ARAGATZ_HVPS_LAB
-const char *diag_hvps_spi(char *out);
-const char *hvps_spi_ready(void);
-const char *hvps_dac_frame(unsigned row, const uint16_t dac[HVPS_ECS]);
-const char *hvps_cathode_ready(const uint32_t *previous);
-const char *hvps_cathode_write(uint32_t word, const uint32_t *previous);
 const char *hvps_command(unsigned n, char **args, char *out);
 int hvps_busy(void);
 void hvps_service(void);
+const char *hvps_job_ready(void);
+const char *hvps_dac_frame(unsigned row, const uint16_t dac[HVPS_ECS]);
+#if ARAGATZ_HVPS_LAB
+const char *diag_hvps_spi(char *out);
+const char *hvps_cathode_ready(const uint32_t *previous);
+const char *hvps_cathode_write(uint32_t word, const uint32_t *previous);
+#else
+const char *hvps_gpio_status(const unsigned *ec, unsigned count, char *out);
+#endif
 #endif
 const char *log_control(unsigned argc, char **args, char *out);
 void log_printf(const char *format, ...) __attribute__((format(printf, 1, 2)));

@@ -299,21 +299,30 @@ control-2.1 or later.""")
 
 
 def hvps_commands(groups):
-    group = command(groups, "hvps", "Inspect HVPS pin status or lab jobs.",
-                    "Control 3.12 and 3.12-wdt read saved pin levels. Only lab firmware "
-                    "supports config and configure. Disconnect the HV module for lab jobs.")
+    group = command(groups, "hvps", "Inspect EC pins and configure DAC codes.",
+                    "Control 3.13 and 3.13-wdt report saved pin levels via status and DAC "
+                    "jobs via config. Independently disable HV before writing DAC codes. "
+                    "Disconnect the HV module for lab firmware.")
     ops = subcommands(group)
     for name, summary in (
         ("status", "Read saved EC pin levels and age, or lab job results."),
-        ("config", "Read the DAC and manual cathode images from PS memory."),
-        ("configure", "Write DAC or cathode codes. Physically disconnect the HV module first."),
+        ("config", "Read job ID, result and saved codes from PS memory."),
+        ("configure", "Send DAC codes with HV independently disabled. Cathodes are lab-only."),
     ):
         details = None
         if name == "status":
-            details = ("Control 3.12 and 3.12-wdt read PS memory without SPI. Check valid and "
+            details = ("Control 3.13 and 3.13-wdt read PS memory without SPI. Check valid and "
                        "age_ms. Only a successful 'diag hvps --gpio' refreshes the data. "
                        "See 'diag hvps --help' before reading GPIO. The codes describe pin "
                        "levels only. Lab firmware reports job results instead.")
+        elif name == "config":
+            details = ("Match id to configure. Poll config while pending. A sent result "
+                       "reports three completed SPI frames. Codes are saved in PS memory "
+                       "without DAC readback or output measurement.")
+        else:
+            details = ("Independently disable HV and stop capture and generation. Control 3.13 "
+                       "and 3.13-wdt require hvps_init=ok. Every DAC job sends all nine codes. "
+                       "Check the returned id with 'hvps config --ec all'.")
         parser = command(ops, name, summary, details)
         parser.allow_abbrev = False
         parser.add_argument("--ec", action="append", required=True, metavar="EC",
@@ -321,9 +330,9 @@ def hvps_commands(groups):
         if name == "configure":
             parser.add_argument("--dac", action="append", metavar="CODE",
                                 help="Decimal 0..4095, one value or one per EC in order. "
-                                     "Select all nine ECs after boot or failure. Check status by ID.")
+                                     "Select all nine ECs after boot or transmission failure.")
             parser.add_argument("--cathode", action="append", metavar="CODE",
-                                help="Manual 0..3, one code or one per EC. First select all nine. "
+                                help="Lab only, module disconnected. Manual 0..3, one code or one per EC. First select all nine. "
                                      "Starts continuous cathode GTU with divider 9 and width 3.")
 
 
@@ -383,7 +392,7 @@ Use ./host/aragatz-read -h for data transfer and file rotation.""",
     p.add_argument("--json", action="store_true", help="Print the result as JSON.")
     groups = subcommands(p, "group")
     command(groups, "info", "Show board identity, firmware and boot diagnostics.", """\
-On Control 3.12 check hvps_init independently of boot_wdt and PL readiness.
+On Control 3.13 check hvps_init independently of boot_wdt and PL readiness.
 Startup writes the MCP23S08 expanders once on a compatible board, including
 after a watchdog reset. This query only reports the saved result.
 Without the HV module a readback failure is expected.""")
@@ -391,7 +400,7 @@ Without the HV module a readback failure is expected.""")
 Stage the intended BIT and ELF on TFTP first. Ensure HV is off independently.
 Stop Capture and the generator, drain all banks and stop the reader.
 The client confirms once. Verify the next boot in the TFTP log.
-Control 3.12 initializes all three HVPS expanders on each compatible boot.
+Control 3.13 initializes all three HVPS expanders on each compatible boot.
 On a JTAG-only bench the board can require a new cold load.""")
     command(groups, "devices", "List devices, IP versions and supported operations.")
     command(groups, "status", "Show device status, bank states and errors.")
@@ -413,7 +422,7 @@ The FCLK0 value assumes a 100/3 MHz reference. PL readiness covers the
 Capture and generator layout checks, not bitstream identity or DDR tests.""")
     hvps = command(tests, "hvps", "Inspect HVPS registers or read the expanders.", """\
 The default request reads AXI registers and reports the saved HVPS boot
-result on Control 3.12. READY refers to the selected SPI
+result on Control 3.13. READY refers to the selected SPI
 engine, intr_level is active low. HVON and HVOK require external feedback.
 Only --gpio reads GPIO, which can clear an interrupt. The firmware checks
 all three expanders first. No command reads INTCAP or initializes HAEN.

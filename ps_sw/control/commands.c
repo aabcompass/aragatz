@@ -235,7 +235,7 @@ static const char *dispatch(unsigned n,char **a,char *out)
 #if ARAGATZ_HVPS_LAB
         if (devices) APPEND(" hvps_diag=read,axi,spi,expanders,snapshot,gpio hvps_ops=status,config,configure hvps_fields=dac,cathode");
 #elif AR_HAVE_HVPS
-        if (devices) APPEND(" hvps_diag=read,axi,expanders,snapshot,gpio hvps_ops=status");
+        if (devices) APPEND(" hvps_diag=read,axi,expanders,snapshot,gpio hvps_ops=status,config,configure hvps_fields=dac");
 #endif
 #if AR_HAVE_HVPS
         if (devices) APPEND(" hvps_ec_mask=0x%03x",(unsigned)ARAGATZ_HVPS_EC_MASK);
@@ -243,21 +243,13 @@ static const char *dispatch(unsigned n,char **a,char *out)
         return NULL;
     }
     if (n && IS(a[0],"hvps")) {
-#if ARAGATZ_HVPS_LAB
+#if AR_HAVE_HVPS
         return hvps_command(n-1,a+1,out);
 #else
-        if (n>=3 && IS(a[2],"status")) {
-            if (n!=3) return "SYNTAX";
-#if AR_HAVE_HVPS
-            return hvps_status(a[1],out);
-#else
-            return "HVPS_UNAVAILABLE";
-#endif
-        }
-        return "HVPS_LAB_ONLY";
+        return "HVPS_UNAVAILABLE";
 #endif
     }
-#if ARAGATZ_HVPS_LAB
+#if AR_HAVE_HVPS
     if (hvps_busy() && ((n>=3 && IS(a[0],"capture") && IS(a[2],"start")) ||
                         (n>=2 && IS(a[0],"gen") && IS(a[1],"start")) ||
                         (n>=3 && IS(a[0],"diag")))) return "BUSY";

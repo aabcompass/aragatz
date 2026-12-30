@@ -158,6 +158,11 @@ class HvpsTest(unittest.TestCase):
     def test_hvps_jobs(self):
         for args, wire, reply, key, value in (
             ("status --ec all", "all status", "id=1 result=sent frames=3", "result", "sent"),
+            ("config --ec all", "all config", "id=3 result=sent frames=3 dac_known=1 error=none "
+             "ec1_dac=0 ec2_dac=0 ec3_dac=0 ec4_dac=0 ec5_dac=0 ec6_dac=0 ec7_dac=0 ec8_dac=0 ec9_dac=0",
+             "ec9_dac", "0"),
+            ("configure --ec all --dac 0,0,0,0,0,0,1,2,3", "all configure dac 0,0,0,0,0,0,1,2,3",
+             "accepted=1 id=4", "id", "4"),
             ("config --ec 4,1", "4,1 config", "ec4_dac=1 ec1_dac=2", "ec1_dac", "2"),
             ("configure --ec all --dac 0", "all configure dac 0", "accepted=1 id=1", "id", "1"),
             ("configure --dac 4095,0 --ec 4,1", "4,1 configure dac 4095,0", "accepted=1 id=2", "id", "2"),
@@ -177,6 +182,14 @@ class HvpsTest(unittest.TestCase):
                                      b"ERR HVPS_NEED_ALL_DAC\n", ("hvps",))
         self.assertNotEqual(code, 0)
         self.assertIn("HVPS_NEED_ALL_DAC", err)
+
+    def test_dac_rejected_by_controller(self):
+        for error in ("HVPS_INIT_REQUIRED", "HVPS_INTR_ACTIVE", "BUSY", "HVPS_SPI_LOCKED"):
+            code, out, err = self.exchange(["configure", "--ec", "all", "--dac", "0"],
+                                           b"hvps all configure dac 0\n", f"ERR {error}\n".encode(), ("hvps",))
+            self.assertNotEqual(code, 0)
+            self.assertFalse(out)
+            self.assertIn(error, err)
 
     def test_reject_invalid_jobs_before_connect(self):
         invalid = ["--ec 0 --dac 0", "--ec 10 --dac 1", "--ec 1,1 --dac 0",

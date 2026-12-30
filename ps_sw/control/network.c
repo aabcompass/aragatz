@@ -279,7 +279,7 @@ int transfer_data(void)
     if (online) {
         if (!ready) { pump(&ctl); return 0; }
         service_channels();
-#if ARAGATZ_HVPS_LAB
+#if AR_HAVE_HVPS
         hvps_service();
 #endif
         pump(&ctl); pump(&data); log_service();

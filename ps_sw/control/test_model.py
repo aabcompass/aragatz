@@ -76,7 +76,7 @@ class ModelTest(unittest.TestCase):
             if mask is not None:
                 cases = ["gpio"]
             if channels == 1 and not lab:
-                cases.append("ec_status")
+                cases.extend(["ec_status", "dac_skip", "dac_intr", "dac_timeout", "dac_restore"])
             for case in cases:
                 with self.subTest(case=case):
                     subprocess.run([str(exe)], env=dict(os.environ, AR_MODEL_CASE=case),

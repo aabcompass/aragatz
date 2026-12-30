@@ -1,5 +1,4 @@
-/* One fixed MCP23S08 initialization at boot. Production TCP commands
- * can read expanders but cannot write them or send DAC commands. */
+/* Fixed expander setup at boot. Only an explicit job sends DAC codes. */
 #include "control.h"
 #include <stdio.h>
 #include <string.h>
@@ -15,16 +14,15 @@ enum {
 };
 
 /* READY is multiplexed by EXP_NOT_DAC. Keep selection and data stable
- * throughout each frame. Production never touches the DAC-only words. */
+ * throughout each frame. Expander sessions only need DATA1. */
 static int spi_locked;
 static const unsigned spi_regs[] = {
-    HK_EXP_NOT_DAC, HK_DATA1,
-#if ARAGATZ_HVPS_LAB
-    HK_DATA2, HK_DATA3,
-#endif
+    HK_EXP_NOT_DAC, HK_DATA1, HK_DATA2, HK_DATA3
 };
 enum { SPI_WORDS = sizeof spi_regs / sizeof spi_regs[0] };
+enum spi_target { SPI_EXP, SPI_DAC };
 struct spi_session {
+    unsigned words;
     uint32_t start, saved[SPI_WORDS];
 };
 
@@ -36,7 +34,7 @@ static int spi_idle(void)
 static const char *spi_frame(const struct spi_session *s, unsigned exp,
                              const uint32_t data[3], unsigned *us)
 {
-    for (unsigned i=0; i<SPI_WORDS; ++i) {
+    for (unsigned i=0; i<s->words; ++i) {
         UINTPTR reg = HK_BASE + spi_regs[i];
         uint32_t value = i ? data[i-1] : ((s->saved[0] & ~1U) | exp);
         Xil_Out32(reg, value);
@@ -66,7 +64,7 @@ static const char *spi_frame(const struct spi_session *s, unsigned exp,
     return exp ? "HVPS_EXP_TIMEOUT" : "HVPS_DAC_TIMEOUT";
 }
 
-const char *hvps_spi_ready(void)
+static const char *hvps_spi_ready(void)
 {
     if (spi_locked) return "HVPS_SPI_LOCKED";
     if (diag_busy() || (gen_rd(GEN_STATUS) & 1U)) return "BUSY";
@@ -79,13 +77,15 @@ const char *hvps_spi_ready(void)
     return spi_idle() ? NULL : "HVPS_SPI_BUSY";
 }
 
-static const char *spi_begin(struct spi_session *s)
+static const char *spi_begin(struct spi_session *s, enum spi_target target)
 {
-    const char *error = hvps_spi_ready();
+    const char *error = target == SPI_DAC ? hvps_job_ready() : hvps_spi_ready();
     if (error) return error;
+    /* The lab SPI test switches from EXP to DAC within a single session. */
+    s->words = (target == SPI_DAC || ARAGATZ_HVPS_LAB) ? SPI_WORDS : 2;
     s->start = Xil_In32(HK_BASE + HK_START);
     if (s->start & 1U) return "HVPS_SPI_BUSY";
-    for (unsigned i=0; i<SPI_WORDS; ++i) s->saved[i] = Xil_In32(HK_BASE + spi_regs[i]);
+    for (unsigned i=0; i<s->words; ++i) s->saved[i] = Xil_In32(HK_BASE + spi_regs[i]);
     return NULL;
 }
 
@@ -98,9 +98,9 @@ static const char *spi_end(const struct spi_session *s, const char *error)
         return error ? error : "HVPS_SPI_LOCKED";
     }
     /* Restore data first and selector last. START is already low. */
-    for (unsigned i=SPI_WORDS; i>0; --i) Xil_Out32(HK_BASE + spi_regs[i-1], s->saved[i-1]);
+    for (unsigned i=s->words; i>0; --i) Xil_Out32(HK_BASE + spi_regs[i-1], s->saved[i-1]);
     int restored = Xil_In32(HK_BASE + HK_START) == s->start;
-    for (unsigned i=0; i<SPI_WORDS; ++i)
+    for (unsigned i=0; i<s->words; ++i)
         if (Xil_In32(HK_BASE + spi_regs[i]) != s->saved[i]) restored = 0;
     if (!restored || !spi_idle()) {
         spi_locked = 1;
@@ -113,7 +113,7 @@ static const char *spi_end(const struct spi_session *s, const char *error)
 const char *diag_hvps_spi(char *out)
 {
     struct spi_session s;
-    const char *error = spi_begin(&s);
+    const char *error = spi_begin(&s, SPI_DAC);
     if (error) return error;
     unsigned exp_us = 0, dac_us = 0;
     error = spi_frame(&s, 1, (uint32_t[]){0x410000U, 0, 0}, &exp_us);
@@ -176,7 +176,7 @@ void hvps_boot_init(void)
     if (boot_exp.attempted || !control_ready()) return;
     boot_exp.attempted = 1;
     struct spi_session s;
-    const char *error = spi_begin(&s);
+    const char *error = spi_begin(&s, SPI_EXP);
     if (error) {
         boot_exp.error = error;
         return;
@@ -225,7 +225,7 @@ const char *diag_hvps_expanders(int snapshot, char *out)
     const unsigned count = snapshot ? REG_COUNT : 2;
     uint8_t value[EXP_CHIPS][REG_COUNT];
     struct spi_session s;
-    const char *error = spi_begin(&s);
+    const char *error = spi_begin(&s, SPI_EXP);
     if (error) return error;
     for (unsigned chip=0; chip<EXP_CHIPS; ++chip) {
         for (unsigned i=0; i<count; ++i) {
@@ -292,7 +292,7 @@ static const char *pin_level(const struct gpio_sample *sample, unsigned bit)
 static const char *read_gpio(struct gpio_sample samples[EXP_CHIPS])
 {
     struct spi_session s;
-    const char *error = spi_begin(&s);
+    const char *error = spi_begin(&s, SPI_EXP);
     if (error) return error;
     if (!(Xil_In32(HK_BASE + HK_INTR_LEVEL) & 1U)) return "HVPS_INTR_ACTIVE";
 
@@ -349,11 +349,8 @@ static struct {
     const char *error;
 } gpio_cache;
 
-const char *hvps_status(const char *selector, char *out)
+const char *hvps_gpio_status(const unsigned *ec, unsigned count, char *out)
 {
-    unsigned ec[HVPS_ECS];
-    unsigned count = hvps_select_ec(selector, ec, NULL);
-    if (!count) return "HVPS_EC";
     unsigned valid = gpio_cache.sequence && !gpio_cache.error;
     char age[24] = "unknown";
     if (valid) {
@@ -418,7 +415,17 @@ const char *diag_hvps_gpio(char *out)
     return error;
 }
 
-#if ARAGATZ_HVPS_LAB
+/* Check at admission and again before each frame. The lab fixture has
+ * neither the expanders nor a driven interrupt line. Never read GPIO here. */
+const char *hvps_job_ready(void)
+{
+#if !ARAGATZ_HVPS_LAB
+    if (!boot_exp.attempted || boot_exp.error) return "HVPS_INIT_REQUIRED";
+    if (!(Xil_In32(HK_BASE + HK_INTR_LEVEL) & 1U)) return "HVPS_INTR_ACTIVE";
+#endif
+    return hvps_spi_ready();
+}
+
 const char *hvps_dac_frame(unsigned row, const uint16_t dac[HVPS_ECS])
 {
     /* hv_cath setDacValue_list: DATA1/2/3 carry EC1/4/7, then 2/5/8,
@@ -431,12 +438,13 @@ const char *hvps_dac_frame(unsigned row, const uint16_t dac[HVPS_ECS])
         data[chip] = ((0x30U | (1U << row)) << 16) | (code << 4);
     }
     struct spi_session s;
-    const char *error = spi_begin(&s);
+    const char *error = spi_begin(&s, SPI_DAC);
     if (error) return error;
     error = spi_frame(&s, 0, data, NULL);
     return spi_end(&s, error);
 }
 
+#if ARAGATZ_HVPS_LAB
 /* Manual profile from hv_cath at 200 MHz. HV_v2 has no AXI done bit.
  * The divider runs continuously after the first explicit full load. */
 enum { MANUAL_WIDTH = 3, MANUAL_DIVIDER = 9 };

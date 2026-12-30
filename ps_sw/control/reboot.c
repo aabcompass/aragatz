@@ -15,7 +15,7 @@ const char *reboot_check(void)
     /* Recovery after PS/layout failure must not probe an untrusted PL. */
     if (!control_ready()) return NULL;
     if (diag_busy() || (gen_rd(GEN_STATUS) & 1U)) return "BUSY";
-#if ARAGATZ_HVPS_LAB
+#if AR_HAVE_HVPS
     if (hvps_busy()) return "BUSY";
 #endif
     for (unsigned i=0; i<channel_count; ++i) {
