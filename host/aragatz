@@ -336,8 +336,12 @@ def hvps_commands(groups):
                        "Check the returned id with 'hvps config --ec all'.")
         parser = command(ops, name, summary, details)
         parser.allow_abbrev = False
-        parser.add_argument("--ec", action="append", required=True, metavar="EC",
+        parser.add_argument("--ec", action="append", required=name != "status", metavar="EC",
                             help="all or a comma-separated list of distinct EC numbers (1..9).")
+        if name == "status":
+            parser.add_argument("-s", "--short", action="store_true",
+                                help="One line of pin codes, default --ec all. '-' disconnected, "
+                                     "U unknown, ! check full status. Without -s, --ec is required.")
         if name == "configure":
             parser.add_argument("--dac", action="append", metavar="CODE",
                                 help="Decimal 0..4095, one value or one per EC in order. "
@@ -348,6 +352,13 @@ def hvps_commands(groups):
 
 
 def validate_hvps(parser, args):
+    if args.op == "status" and args.short:
+        if args.json:
+            parser.error("--short and --json are separate output formats")
+        if args.ec is None:
+            args.ec = ["all"]
+    if args.ec is None:
+        parser.error("--ec is required without --short")
     if len(args.ec) != 1:
         parser.error("specify --ec once")
     args.ec = args.ec[0]
@@ -375,6 +386,52 @@ def validate_hvps(parser, args):
                 or int(code) > limit for code in codes):
             parser.error(f"--{field} requires one decimal code 0..{limit} or one per selected EC")
         setattr(args, field, values[0])
+
+
+def format_hvps_short(data, selection):
+    """Render the existing cached GPIO reply. Never initiate an SPI read."""
+    if data.get("source") != "gpio_cache" or data.get("valid") not in ("0", "1"):
+        raise ValueError("short status requires a GPIO cache reply from Control")
+    valid = data["valid"] == "1" and data.get("error") == "none"
+    age = data.get("age_ms", "")
+    if valid and (not age.isdecimal() or len(age) > 20):
+        raise ValueError("missing or invalid GPIO age")
+    age_ms = int(age) if valid else None
+
+    active = int(data.get("active", "0"), 0)
+    uncertain = int(data.get("unconfirmed", "0"), 0)
+    warning = (data.get("error") != "none" or data.get("fault", "none") != "none"
+               or uncertain != 0 or any(int(data.get(k, "0"), 0) for k in ("pending", "tripped"))
+               or (active != 0 and (age_ms is None or age_ms > 500)))
+    codes = {"off": "0", "on_not_ok": "1", "unexpected": "2", "on_ok": "3"}
+    numbers = "123456789" if selection == "all" else selection.split(",")
+    symbols = []
+    for number in numbers:
+        key = "ec" + number
+        bit = 1 << (int(number) - 1)
+        state = data.get(key)
+        if state == "not_connected":
+            symbols.append("-")
+        elif not valid or state == "unknown" or uncertain & bit:
+            symbols.append("U")
+        else:
+            code = codes.get(state)
+            if code is None or data.get(key + "_code") != code:
+                raise ValueError(f"inconsistent GPIO status for {key}")
+            symbols.append(code)
+            # A late HVOK can give code 3 while only HVON is monitored.
+            if code in ("1", "2") or (code == "3" and data.get(key + "_protection") != "hvon_hvok"):
+                warning = True
+            if bool(active & bit) != (code in ("1", "3")):
+                warning = True
+    if selection == "all":
+        line = " ".join(f"EC{i+1}-{i+3}={''.join(symbols[i:i+3])}" for i in (0, 3, 6))
+    else:
+        line = " ".join(f"EC{n}={s}" for n, s in zip(numbers, symbols))
+    age_text = "?"
+    if age_ms is not None:
+        age_text = f"{age_ms}ms" if age_ms < 1000 else f"{age_ms // 1000}s"
+    return f"{line} age={age_text}" + (" !" if warning else "")
 
 
 def build_parser():
@@ -561,6 +618,8 @@ def main():
     result=execute(args)
     if args.json:
         print(json.dumps(result,sort_keys=True))
+    elif args.group == "hvps" and args.op == "status" and args.short:
+        print(format_hvps_short(result, args.ec))
     elif args.group == "ddr" and args.op == "toc":
         print(format_toc(result))
     else:

@@ -10,12 +10,13 @@ CLI = Path(__file__).with_name("aragatz")
 
 
 class HvpsTest(unittest.TestCase):
-    def exchange(self, flags, request, reply, group=("diag", "hvps")):
+    def exchange(self, flags, request, reply, group=("diag", "hvps"), *, as_json=True):
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             listener.listen()
             listener.settimeout(4)
-            args = [sys.executable, str(CLI), "--json", "--board", "127.0.0.1", "--port",
+            output = ["--json"] if as_json else []
+            args = [sys.executable, str(CLI), *output, "--board", "127.0.0.1", "--port",
                     str(listener.getsockname()[1]), "--timeout", "3", *group, *flags]
             with subprocess.Popen(args, text=True, stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE) as client:
@@ -166,6 +167,59 @@ class HvpsTest(unittest.TestCase):
                     f"hvps {selection} status\n".encode(), f"OK {reply}\n".encode(), ("hvps",))
                 self.assertEqual(code, 0, err)
                 self.assertEqual(json.loads(out), dict(item.split("=") for item in reply.split()))
+
+    def short_status(self, flags, ec, fields, expected):
+        code, out, err = self.exchange(["status", *flags.split()], f"hvps {ec} status\n".encode(),
+            f"OK source=gpio_cache {fields}\n".encode(), ("hvps",), as_json=False)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out, expected + "\n")
+        self.assertLess(len(out), 80)
+
+    def test_short_status_all(self):
+        unwired = " ".join(f"ec{i}=not_connected" for i in range(1, 7))
+        unknown = "ec7=unknown ec8=unknown ec9=unknown"
+        self.short_status("--short", "all",
+            f"valid=0 age_ms=unknown error=none {unwired} {unknown}",
+            "EC1-3=--- EC4-6=--- EC7-9=UUU age=?")
+        self.short_status("--ec all -s", "all",
+            f"valid=1 age_ms=8 error=none active=0x080 {unwired} ec7=off ec7_code=0 "
+            "ec8=on_ok ec8_code=3 ec8_protection=hvon_hvok ec9=off ec9_code=0",
+            "EC1-3=--- EC4-6=--- EC7-9=030 age=8ms")
+        self.short_status("-s", "all", f"valid=0 error=HVPS_SPI_BUSY {unwired} {unknown}",
+            "EC1-3=--- EC4-6=--- EC7-9=UUU age=? !")
+
+    def test_short_status_preserves_order_and_flags(self):
+        self.short_status("--short --ec 9,4,7", "9,4,7",
+            "valid=1 age_ms=20 error=none ec7=unexpected ec7_code=2 ec4=not_connected "
+            "ec9=on_not_ok ec9_code=1 active=0x100", "EC9=1 EC4=- EC7=2 age=20ms !")
+        live = "valid=1 error=none active=0x040 ec7=on_ok ec7_code=3 "
+        self.short_status("--ec 7 -s", "7", live + "age_ms=7 ec7_protection=hvon_only",
+                          "EC7=3 age=7ms !")
+        self.short_status("-s --ec 7", "7", live + "age_ms=501 ec7_protection=hvon_hvok",
+                          "EC7=3 age=501ms !")
+        off = "valid=1 error=none active=0x000 ec7=off ec7_code=0 age_ms=1958076 "
+        self.short_status("--ec 7 -s", "7", off, "EC7=0 age=1958s")
+        for field in ("unconfirmed=0x040", "pending=0x01000", "tripped=0x040", "fault=HVPS_INTR_STUCK"):
+            with self.subTest(field=field):
+                symbol = "U" if field.startswith("unconfirmed") else "0"
+                self.short_status("--ec 7 -s", "7", off + field, f"EC7={symbol} age=1958s !")
+
+    def test_short_status_never_invents_levels(self):
+        for reply in ("OK id=1 result=sent", "ERR PL_UNAVAILABLE",
+                      "OK source=gpio_cache valid=1 age_ms=10 error=none ec7=on_ok ec7_code=0"):
+            code, out, err = self.exchange(["status", "-s", "--ec", "7"], b"hvps 7 status\n",
+                                          (reply+"\n").encode(), ("hvps",), as_json=False)
+            self.assertNotEqual(code, 0)
+            self.assertEqual(out, "")
+            self.assertTrue(err)
+
+    def test_short_status_option_scope(self):
+        for args in ("--json hvps status -s", "hvps status -s --ec 8,8", "hvps status --sho",
+                     "hvps status -s --ec 7 --ec 8", "hvps on --ec all -s", "hvps off -s"):
+            with self.subTest(args=args):
+                result = subprocess.run([sys.executable, str(CLI), "--board", "127.0.0.1",
+                                         *args.split()], capture_output=True, timeout=4)
+                self.assertEqual(result.returncode, 2, result.stderr)
 
     def test_hvps_status_rejects_bad_selection(self):
         for flags in ("", "--ec 0", "--ec 10", "--ec 7,7", "--ec 7,", "--ec 07",
