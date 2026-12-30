@@ -1,0 +1,57 @@
+HV на loz  |  Control 3.15-wdt  |  EC7, EC8, EC9
+В каталоге ~/xil_proj/aragatz выполняйте команды по одной.
+
+ВЫКЛЮЧИТЬ ВСЕ EC И ПРОВЕРИТЬ  (доступно и во время захвата)
+  ./host/aragatz hvps off --ec all
+  ./host/aragatz hvps config --ec all
+  ./host/aragatz hvps status --ec all
+config — последнее задание и уставки. Сверьте id с ответом на off.
+accepted=1 означает приём. При result=pending повторяйте только config.
+Ждите result=off, error=none. В status нужны active=0x000, unconfirmed=0x000
+и три кода 0. При потере связи или неподтверждённом OFF независимо снимите HV.
+Остановка захвата и потеря Ethernet сами по себе HV не выключают.
+
+КАК ЧИТАТЬ STATUS
+Проверьте valid=1 и возраст данных age_ms. В покое данные могут быть старыми.
+Код EC   0 выключен   1 включён без HVOK   2 HVOK без HVON   3 включён, HVOK
+При hvon_only контролируется только HVON, даже если код вернулся к 3.
+Показания GPIO не заменяют измерение напряжения.
+
+ПОДГОТОВКА  (HV независимо заблокировано, логика под питанием)
+Защитите ФЭУ от света. Остановите генератор и захват, выгрузите банки.
+  ./host/aragatz info
+  ./host/aragatz status
+  ./host/aragatz diag hvps
+Проверьте hvps_init=ok, boot_wdt=confirmed, gen0=0, пустые банки, ready=1.
+При hvps_irq_chain=untested один раз проверьте IRQ. Нужен irq=pass.
+  ./host/aragatz diag hvps --irq
+Обновите GPIO и проверьте три кода 0.
+  ./host/aragatz diag hvps --gpio
+  ./host/aragatz hvps status --ec all
+При любой ошибке подготовки не включайте HV.
+
+УСТАВКИ  (при заблокированном HV)
+После загрузки задайте все 9 кодов ЦАП. В примере код 2500 у EC7–EC9.
+  ./host/aragatz hvps configure --ec all --dac 0,0,0,0,0,0,2500,2500,2500
+  ./host/aragatz hvps config --ec all
+Сверьте id и коды. Ожидайте result=sent, frames=3, dac_known=1, error=none.
+Другие примеры для ЦАП (0…4095) и катодов (0…3). При on все катоды получат 3.
+  ./host/aragatz hvps configure --ec 8,9 --dac 2500
+  ./host/aragatz hvps configure --ec all --cathode 3
+
+КОРОТКАЯ ПРОВЕРКА  (оператор готов независимо снять HV)
+Сначала проверьте настройки без включения. Для группы замените 8 на 7,8,9.
+  ./host/check_hvps.py --ec 8
+После Preflight OK можно включить EC с выдержкой 3 с до запроса статуса.
+  ./host/check_hvps.py --ec 8 --run
+Скрипт отправит OFF даже при тайм-ауте чтения. Ждите OFF verified и PASS.
+
+РУЧНОЕ ВКЛЮЧЕНИЕ  (без таймера, оператор готов независимо снять HV)
+Для on и off укажите один EC, список или all (EC7–EC9).
+Перед включением проверьте уставки и hvps_irq_chain=pass в info.
+  ./host/aragatz hvps on --ec 7,8,9
+  ./host/aragatz hvps config --ec all
+  ./host/aragatz hvps status --ec all
+До запуска захвата проверьте result=on, active=0x1c0, fault=none,
+три кода 3 и защиту hvon_hvok. При тайм-ауте не повторяйте on.
+При ошибке или после работы выключите все EC и проверьте по первому разделу.
