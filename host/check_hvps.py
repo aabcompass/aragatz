@@ -95,6 +95,15 @@ def check_pins(data, active=(), previous=None):
     return sample
 
 
+def check_idle(call):
+    state = call("status")
+    expect(state, gen0="0", d1_error="0")
+    capture = int(state.get("d1", "-1")) & 15
+    if not state.get("d1_banks", "").startswith("0/") or capture not in (0, 6):
+        raise ValueError("capture is not idle or banks are not empty")
+    expect(call("diag hvps"), ready="1", intr_level="1", adcv="0", transmit="0")
+
+
 def preflight(call, dac=DAC):
     info = call("info")
     if info.get("firmware") not in ("control-3.15-wdt", "control-3.16-wdt"):
@@ -107,12 +116,7 @@ def preflight(call, dac=DAC):
     if info["firmware"] == "control-3.16-wdt":
         ops += ",init"
     expect(call("devices"), hvps_ec_mask="0x1c0", hvps_ops=ops)
-    state = call("status")
-    expect(state, gen0="0", d1_error="0")
-    capture = int(state.get("d1", "-1")) & 15
-    if not state.get("d1_banks", "").startswith("0/") or capture not in (0, 6):
-        raise ValueError("capture is not idle or banks are not empty")
-    expect(call("diag hvps"), ready="1", intr_level="1", adcv="0", transmit="0")
+    check_idle(call)
     sample = check_pins(call(STATUS))
     config = call(CONFIG)
     expect(config, dac_known="1", error="none",
