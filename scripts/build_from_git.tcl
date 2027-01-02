@@ -62,8 +62,8 @@ set xdc_dir [file join $root constraints]
 
 if {[file isdirectory $xdc_dir]} {
     foreach f [glob -nocomplain -directory $xdc_dir *.xdc] {
-        # add_hvps_xdc checks the external ports after the PS preset and BD edits.
-        if {[file tail $f] eq "hvps.xdc"} { continue }
+        # Both sets of board constraints are attached after their BD checks.
+        if {[file tail $f] in {hvps.xdc artix_loader.xdc}} { continue }
         add_files -norecurse -fileset constrs_1 $f
     }
 }
@@ -122,8 +122,11 @@ puts "PS7 DDR high address: [get_property CONFIG.PCW_DDR_RAM_HIGHADDR $ps]"
 # entry point saves the resulting design. The preset enables IRQ_F2P.
 source [file join $script_dir add_hvps_bd.tcl]
 source [file join $script_dir add_hvps_xdc.tcl]
+source [file join $script_dir artix_loader.tcl]
+::artix::run add $build_dir
+::artix::constraints 1
 save_bd_design
-puts "HVPS: saved design_1 in the new project at $build_dir"
+puts "HVPS + Artix loader: saved design_1 in the new project at $build_dir"
 
 # Generate top-level HDL wrapper.
 set wrapper [make_wrapper -files $bd -top]
@@ -139,5 +142,5 @@ puts "========================================"
 puts "Aragatz reconstructed from Git"
 puts "Project: $build_dir"
 puts "Camera RTL files: [llength $rtl_sources]"
-puts "Block Design: design_1 (Capture, Generator, HVPS)"
+puts "Block Design: design_1 (Capture, Generator, HVPS, Artix loader)"
 puts "========================================"

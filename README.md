@@ -12,6 +12,8 @@ Control 3.16-wdt при загрузке [настраивает три расш
 
 ## Сборка, управление и захват
 
+[Загрузчик трёх Artix — настройка и проверка BD в Vivado 2023.1](docs/artix_loader.md)
+
 [Control 3.16 с таймером запуска — сборка, стенд и восстановление по TFTP](ps_sw/control/README.md#boot-wdt)
 
 [HVPS — сборка Vivado, диагностика и управление ЦАП и катодами по Ethernet в Control 3.16](docs/hvps.md)
